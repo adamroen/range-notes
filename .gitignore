@@ -1,0 +1,13 @@
+# Never commit personal practice data or media
+*.jpg
+*.jpeg
+*.heic
+*.mov
+*.mp4
+IMG_*
+Screenshot*
+range-notes-backup-*.json
+*.csv
+*.zip
+.DS_Store
+Thumbs.db

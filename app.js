@@ -60,6 +60,9 @@ function parseDay(s) { const p = String(s).split('-').map(Number); return new Da
 const byDateAsc = (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
 const byDateDesc = (a, b) => byDateAsc(b, a);
 const drillById = id => DRILLS.find(d => d.id === id);
+// Own-key check. `'constructor' in obj` is true for any object, so `in` let junk categories through.
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const isDay = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s));
 
 /* ---------- stats ---------- */
 function summarize(rounds) {
@@ -84,7 +87,7 @@ function summarize(rounds) {
 function minutesByCat(sessions, days, now) {
   const out = {}; CATS.forEach(c => out[c] = 0);
   const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
-  for (const s of sessions) if (s.cat in out && parseDay(s.date) >= cutoff) out[s.cat] += num(s.minutes);
+  for (const s of sessions) if (has(out, s.cat) && parseDay(s.date) >= cutoff) out[s.cat] += num(s.minutes);
   return out;
 }
 
@@ -190,12 +193,16 @@ function sanitize(raw) {
     score: num(r.score), par: num(r.par), putts: num(r.putts), threePutts: num(r.threePutts), fwHit: num(r.fwHit), fwTotal: num(r.fwTotal),
     gir: num(r.gir), penalties: num(r.penalties), udMade: num(r.udMade), udAtt: num(r.udAtt), notes: String(r.notes || '')
   }));
-  d.sessions = arr(raw.sessions).filter(s => s && s.date && s.cat in SHARE).map(s => ({
-    id: String(s.id || uid()), date: String(s.date), cat: s.cat, minutes: num(s.minutes), drillId: s.drillId ? String(s.drillId) : '',
-    made: num(s.made), attempts: num(s.attempts), notes: String(s.notes || '')
-  }));
+  d.sessions = arr(raw.sessions).filter(s => s && s.date && has(SHARE, s.cat)).map(s => {
+    const attempts = Math.max(0, num(s.attempts));
+    return { id: String(s.id || uid()), date: String(s.date), cat: s.cat, minutes: num(s.minutes), drillId: s.drillId ? String(s.drillId) : '',
+      made: Math.min(Math.max(0, num(s.made)), attempts), attempts, notes: String(s.notes || '') };
+  });
   d.shots = arr(raw.shots).filter(s => s && s.club && num(s.dist) > 0).map(s => ({ id: String(s.id || uid()), date: String(s.date || ''), club: String(s.club), dist: num(s.dist) }));
   d.lastBackup = raw.lastBackup ? String(raw.lastBackup) : null;
+  // Keep top-level sections this version doesn't know about (e.g. data saved by a newer version),
+  // so an older cached copy of the app never silently drops them on its next save.
+  for (const k of Object.keys(raw)) if (!has(d, k)) d[k] = raw[k];
   return d;
 }
 
@@ -219,7 +226,7 @@ function lineSvg(points, opts) {
     '<text x="' + (w - padR) + '" y="' + (h - 6) + '" class="axis" text-anchor="end">' + esc(points[points.length - 1].x) + '</text></svg>';
 }
 
-const logic = { KEY, CATS, LABEL, SHARE, DRILLS, defaults, summarize, minutesByCat, categoryGaps, buildPlan, pickDrills, drillHistory, drillSummary, clubStats, toCSV, csvCell, sanitize, lineSvg, median, mean, todayStr, esc, num };
+const logic = { KEY, CATS, LABEL, SHARE, DRILLS, defaults, summarize, minutesByCat, categoryGaps, buildPlan, pickDrills, drillHistory, drillSummary, clubStats, toCSV, csvCell, sanitize, lineSvg, median, mean, todayStr, esc, num, isDay };
 root.RN = logic;
 if (typeof module !== 'undefined' && module.exports) module.exports = logic;
 if (typeof document === 'undefined' || !document.getElementById('app')) return;
@@ -232,7 +239,14 @@ let prefill = {};
 let roundMetric = 'score18';
 
 function load() {
-  try { const raw = localStorage.getItem(KEY); if (raw) data = sanitize(JSON.parse(raw)); } catch (e) { data = defaults(); }
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); if (raw) data = sanitize(JSON.parse(raw)); }
+  catch (e) {
+    // Don't let the next save overwrite unreadable data: park a copy first.
+    data = defaults();
+    try { if (raw) localStorage.setItem(KEY + '.unreadable.' + Date.now(), raw); } catch (e2) {}
+    notice = 'Saved data could not be read. A copy was kept on this device. Restore from your latest backup in Settings.';
+  }
 }
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(data)); return true; }
@@ -299,6 +313,11 @@ function roundMetricPoint(r, m) {
 }
 const METRICS = { score18: 'Score (per 18)', putts18: 'Putts (per 18)', three18: '3-putts (per 18)', pen18: 'Penalties (per 18)', fir: 'Fairways hit %', gir: 'GIR %' };
 
+function roundChart() {
+  const pts = data.rounds.slice().sort(byDateAsc).map(r => ({ x: r.date.slice(5), y: roundMetricPoint(r, roundMetric) })).filter(q => q.y != null);
+  return lineSvg(pts.slice(-12), { label: METRICS[roundMetric], suffix: roundMetric === 'fir' || roundMetric === 'gir' ? '%' : '' });
+}
+
 function roundsView() {
   const p = prefill.round || {};
   let h = backupBanner() + '<section class="card"><h2>Log a round</h2><form data-form="round">' +
@@ -321,8 +340,7 @@ function roundsView() {
   const rs = data.rounds.slice().sort(byDateAsc);
   h += '<section class="card"><h2>Trend</h2><select data-act="metric">' +
     Object.keys(METRICS).map(k => '<option value="' + k + '"' + (k === roundMetric ? ' selected' : '') + '>' + METRICS[k] + '</option>').join('') + '</select>';
-  const pts = rs.map(r => ({ x: r.date.slice(5), y: roundMetricPoint(r, roundMetric) })).filter(q => q.y != null);
-  h += lineSvg(pts.slice(-12), { label: METRICS[roundMetric], suffix: roundMetric === 'fir' || roundMetric === 'gir' ? '%' : '' }) + '</section>';
+  h += '<div id="round-chart">' + roundChart() + '</div></section>';
 
   h += '<section class="card"><h2>History</h2>';
   if (!rs.length) h += '<p class="muted">No rounds yet.</p>';
@@ -335,6 +353,11 @@ function roundsView() {
   return h + '</section>';
 }
 
+function drillOptions(cat, drill) {
+  return '<option value="">None, just practice time</option>' +
+    DRILLS.filter(d => d.cat === cat).map(d => '<option value="' + d.id + '"' + (drill && drill.id === d.id ? ' selected' : '') + '>' + esc(d.name) + ' (out of ' + d.attempts + ')</option>').join('');
+}
+
 function practiceView() {
   const p = prefill.session || {};
   const drill = p.drillId ? drillById(p.drillId) : null;
@@ -343,8 +366,7 @@ function practiceView() {
     '<label>Date<input type="date" name="date" value="' + todayStr() + '" required></label>' +
     '<label>Area<select name="cat" data-act="catchange">' + CATS.map(c => '<option value="' + c + '"' + (c === cat ? ' selected' : '') + '>' + LABEL[c] + '</option>').join('') + '</select></label>' +
     '<label>Minutes<input type="number" name="minutes" inputmode="numeric" min="1" value="' + esc(p.minutes || 30) + '" required></label>' +
-    '<label>Drill (optional)<select name="drillId"><option value="">None, just practice time</option>' +
-    DRILLS.filter(d => d.cat === cat).map(d => '<option value="' + d.id + '"' + (drill && drill.id === d.id ? ' selected' : '') + '>' + esc(d.name) + ' (out of ' + d.attempts + ')</option>').join('') + '</select></label>' +
+    '<label>Drill (optional)<select name="drillId">' + drillOptions(cat, drill) + '</select></label>' +
     '<label>Result (count)<input type="number" name="made" inputmode="numeric" min="0" placeholder="Leave empty if no drill"></label>' +
     '<label>Notes<textarea name="notes" rows="2" maxlength="400"></textarea></label>' +
     '<p class="err" id="err-session"></p><button type="submit" class="primary">Save session</button></form></section>';
@@ -419,7 +441,23 @@ function download(name, text, type) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  // iOS may still be showing its preview sheet, so keep the URL alive for a while.
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+// On iPhone, a home-screen app can't reliably download files (and only the first of several
+// downloads goes through). The share sheet works and offers "Save to Files", AirDrop, Mail.
+// Must be called straight from a tap, with no await before it. Resolves true if saved/shared.
+function saveFiles(items) {
+  let files = null;
+  try { files = items.map(it => new File([it.text], it.name, { type: it.type })); } catch (e) {}
+  if (files && navigator.canShare && navigator.share && navigator.canShare({ files })) {
+    return navigator.share({ files, title: 'Range Notes export' }).then(() => true, err => {
+      if (err && err.name === 'AbortError') return false;
+      items.forEach(it => download(it.name, it.text, it.type)); return true;
+    });
+  }
+  items.forEach((it, i) => setTimeout(() => download(it.name, it.text, it.type), i * 400));
+  return Promise.resolve(true);
 }
 function fieldVal(form, n) { return form.elements[n] ? form.elements[n].value : ''; }
 function showErr(id, msg) { const e = document.getElementById(id); if (e) e.textContent = msg; }
@@ -430,7 +468,7 @@ function submitRound(form) {
     score: v('score'), par: v('par'), putts: v('putts'), threePutts: v('threePutts'), penalties: v('penalties'),
     fwHit: v('fwHit'), fwTotal: v('fwTotal'), gir: v('gir'), udMade: v('udMade'), udAtt: v('udAtt'), notes: fieldVal(form, 'notes').trim() };
   let err = '';
-  if (!r.date) err = 'Pick a date.';
+  if (!isDay(r.date)) err = 'Pick a date.';
   else if (r.score < r.holes || r.score > r.holes * 12) err = 'Score looks off for ' + r.holes + ' holes.';
   else if (r.putts < 0 || r.putts > r.holes * 5) err = 'Putts look off.';
   else if (r.threePutts > r.holes || r.threePutts * 3 > r.putts + 0) err = '3-putts do not fit the putt total.';
@@ -445,7 +483,9 @@ function submitSession(form) {
   const cat = fieldVal(form, 'cat'), drillId = fieldVal(form, 'drillId'), d = drillId ? drillById(drillId) : null;
   const minutes = num(fieldVal(form, 'minutes')), madeRaw = fieldVal(form, 'made');
   let made = 0, attempts = 0, err = '';
-  if (d) {
+  // iOS lets you clear a date field; a session with no date would vanish on next load.
+  if (!isDay(fieldVal(form, 'date'))) err = 'Pick a date.';
+  else if (d) {
     if (madeRaw === '') err = 'Enter the result for this drill, or choose "None".';
     made = num(madeRaw); attempts = d.attempts;
     if (made < 0 || made > attempts) err = 'Result must be between 0 and ' + attempts + '.';
@@ -488,23 +528,35 @@ document.addEventListener('click', e => {
   else if (act === 'delround') { if (confirm('Delete this round?')) { data.rounds = data.rounds.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'delsession') { if (confirm('Delete this session?')) { data.sessions = data.sessions.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'delshot') { data.shots = data.shots.filter(r => r.id !== b.dataset.id); save(); render(); }
-  else if (act === 'exportjson') { data.lastBackup = todayStr(); save(); download('range-notes-backup-' + todayStr() + '.json', JSON.stringify(data, null, 2)); render(); }
+  else if (act === 'exportjson') {
+    const day = todayStr();
+    const text = JSON.stringify(Object.assign({}, data, { lastBackup: day }), null, 2);
+    saveFiles([{ name: 'range-notes-backup-' + day + '.json', text, type: 'application/json' }]).then(ok => {
+      if (!ok) return;
+      data.lastBackup = day; if (save()) notice = 'Backup exported. Keep it somewhere other than this phone, e.g. iCloud Drive.';
+      render();
+    });
+  }
   else if (act === 'exportcsv') {
-    download('rounds.csv', toCSV(data.rounds, ['date', 'course', 'holes', 'score', 'par', 'putts', 'threePutts', 'penalties', 'fwHit', 'fwTotal', 'gir', 'udMade', 'udAtt', 'notes']), 'text/csv');
-    setTimeout(() => download('practice.csv', toCSV(data.sessions, ['date', 'cat', 'minutes', 'drillId', 'made', 'attempts', 'notes']), 'text/csv'), 400);
-    setTimeout(() => download('distances.csv', toCSV(data.shots, ['date', 'club', 'dist']), 'text/csv'), 800);
+    saveFiles([
+      { name: 'rounds.csv', text: toCSV(data.rounds, ['date', 'course', 'holes', 'score', 'par', 'putts', 'threePutts', 'penalties', 'fwHit', 'fwTotal', 'gir', 'udMade', 'udAtt', 'notes']), type: 'text/csv' },
+      { name: 'practice.csv', text: toCSV(data.sessions, ['date', 'cat', 'minutes', 'drillId', 'made', 'attempts', 'notes']), type: 'text/csv' },
+      { name: 'distances.csv', text: toCSV(data.shots, ['date', 'club', 'dist']), type: 'text/csv' }
+    ]);
   }
   else if (act === 'wipe') { if (confirm('Erase all rounds, practice and distances on this device? Export a backup first.') && confirm('This cannot be undone. Erase everything?')) { data = defaults(); save(); view = 'home'; render(); } }
 });
 
 document.addEventListener('change', e => {
   const t = e.target;
-  if (t.dataset && t.dataset.act === 'metric') { roundMetric = t.value; render(); }
+  // Update in place: a full re-render would wipe half-typed form fields and jump to the top.
+  if (t.dataset && t.dataset.act === 'metric') { roundMetric = t.value; const c = document.getElementById('round-chart'); if (c) c.innerHTML = roundChart(); }
   else if (t.dataset && t.dataset.act === 'catchange') {
-    const f = t.form; prefill = { session: { cat: t.value, minutes: fieldVal(f, 'minutes') } }; render();
+    const sel = t.form.elements.drillId; if (sel) sel.innerHTML = drillOptions(t.value, null);
   }
   else if (t.dataset && t.dataset.act === 'import' && t.files && t.files[0]) {
     const file = t.files[0], rd = new FileReader();
+    t.value = ''; // so picking the same file again still fires "change"
     rd.onload = () => {
       try {
         const parsed = JSON.parse(rd.result);
