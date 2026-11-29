@@ -1,5 +1,5 @@
 // Bump CACHE whenever any file below changes, so phones drop the old copy.
-const CACHE = 'range-notes-v2';
+const CACHE = 'range-notes-v3';
 const FILES = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 // At the range a weak signal can leave a request hanging. Give the network this long, then use the cache.
 const NET_TIMEOUT_MS = 3000;

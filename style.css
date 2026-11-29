@@ -46,3 +46,7 @@ nav { position: fixed; left: 0; right: 0; bottom: 0; display: flex; background: 
 nav button { flex: 1; margin: 0; border: 0; border-radius: 0; padding: 14px 4px; background: transparent; font-size: 14px; color: var(--muted); }
 nav button.on { color: var(--green); font-weight: 700; box-shadow: inset 0 3px 0 var(--green); }
 .file input { margin-top: 6px; }
+/* iOS Safari gives date inputs a native minimum width that ignores width:100%, so they spill off the card. */
+input, select, textarea { min-width: 0; max-width: 100%; }
+input[type="date"] { -webkit-appearance: none; appearance: none; min-height: 44px; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }
