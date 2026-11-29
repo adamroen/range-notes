@@ -1,5 +1,7 @@
 (function (root) {
 'use strict';
+// index.html loads import.js first. `let` so boot can fetch it if a stale cached index.html didn't.
+let RNI = root.RNImport || (typeof require === 'function' ? require('./import.js') : null);
 
 /* ---------- constants ---------- */
 const KEY = 'rangenotes.v1';
@@ -37,7 +39,8 @@ function defaults() {
       // Starter goals for a 20-30 handicap. Edit them in Settings.
       goals: { putts: 38, threePutts: 3, penalties: 3, firPct: 40, girPct: 15, scramblePct: 20 }
     },
-    rounds: [], sessions: [], shots: [], lastBackup: null
+    // imports: per-club session averages from range screenshots. Never mixed into `shots`.
+    rounds: [], sessions: [], shots: [], imports: [], lastBackup: null
   };
 }
 
@@ -84,10 +87,17 @@ function summarize(rounds) {
   };
 }
 
-function minutesByCat(sessions, days, now) {
+function minutesByCat(sessions, days, now, imports) {
   const out = {}; CATS.forEach(c => out[c] = 0);
   const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
   for (const s of sessions) if (has(out, s.cat) && parseDay(s.date) >= cutoff) out[s.cat] += num(s.minutes);
+  // Imported range sessions count only if minutes were entered, split across areas by shots.
+  for (const imp of imports || []) {
+    if (parseDay(imp.date) < cutoff) continue;
+    const m = RNI.importMinutesByCat(imp);
+    for (const k of Object.keys(m)) if (has(out, k)) out[k] += m[k];
+  }
+  for (const k of CATS) out[k] = Math.round(out[k]);
   return out;
 }
 
@@ -134,7 +144,7 @@ function buildPlan(data, now, minutes) {
   const recent = data.rounds.slice().sort(byDateDesc).slice(0, 5);
   const sum = summarize(recent);
   const { gap, why } = categoryGaps(sum, data.settings.goals);
-  const mins = minutesByCat(data.sessions, 14, now);
+  const mins = minutesByCat(data.sessions, 14, now, data.imports);
   const total = CATS.reduce((a, c) => a + mins[c], 0);
   const rows = CATS.map(c => {
     const actual = total ? mins[c] / total : 0;
@@ -199,6 +209,7 @@ function sanitize(raw) {
       made: Math.min(Math.max(0, num(s.made)), attempts), attempts, notes: String(s.notes || '') };
   });
   d.shots = arr(raw.shots).filter(s => s && s.club && num(s.dist) > 0).map(s => ({ id: String(s.id || uid()), date: String(s.date || ''), club: String(s.club), dist: num(s.dist) }));
+  d.imports = RNI.sanitizeImports(raw.imports);
   d.lastBackup = raw.lastBackup ? String(raw.lastBackup) : null;
   // Keep top-level sections this version doesn't know about (e.g. data saved by a newer version),
   // so an older cached copy of the app never silently drops them on its next save.
@@ -283,7 +294,7 @@ function homeView() {
   });
   h += '</section>';
 
-  const wk = minutesByCat(data.sessions, 7, new Date());
+  const wk = minutesByCat(data.sessions, 7, new Date(), data.imports);
   const totalWk = CATS.reduce((a, c) => a + wk[c], 0);
   h += '<section class="card"><h2>Last 7 days</h2><p>' + totalWk + ' minutes of practice' + (totalWk ? ': ' + CATS.filter(c => wk[c]).map(c => LABEL[c] + ' ' + wk[c]).join(', ') : '') + '.</p></section>';
 
@@ -362,7 +373,11 @@ function practiceView() {
   const p = prefill.session || {};
   const drill = p.drillId ? drillById(p.drillId) : null;
   const cat = drill ? drill.cat : (p.cat || 'putting');
-  let h = backupBanner() + '<section class="card"><h2>Log practice</h2><form data-form="session">' +
+  let h = backupBanner() + '<section class="card"><h2>Import a range session</h2>' +
+    '<p class="muted">Pick screenshots of the per-club summary screen (club, shots, average yards). Include both the Flat Carry and Total Distance views if you want both. They are read on this phone and not kept.</p>' +
+    '<label class="file">Choose screenshots<input type="file" accept="image/*" multiple data-act="shots"></label>' +
+    '<button data-act="manualimport">Enter a range session by hand</button></section>' +
+    '<section class="card"><h2>Log practice</h2><form data-form="session">' +
     '<label>Date<input type="date" name="date" value="' + todayStr() + '" required></label>' +
     '<label>Area<select name="cat" data-act="catchange">' + CATS.map(c => '<option value="' + c + '"' + (c === cat ? ' selected' : '') + '>' + LABEL[c] + '</option>').join('') + '</select></label>' +
     '<label>Minutes<input type="number" name="minutes" inputmode="numeric" min="1" value="' + esc(p.minutes || 30) + '" required></label>' +
@@ -383,9 +398,16 @@ function practiceView() {
     h += '</div>';
   });
   h += '</section><section class="card"><h2>Recent sessions</h2>';
-  const ss = data.sessions.slice().sort(byDateDesc).slice(0, 20);
+  const ss = data.sessions.map(s => ({ s, date: s.date })).concat(data.imports.map(i => ({ imp: i, date: i.date }))).sort(byDateDesc).slice(0, 20);
   if (!ss.length) h += '<p class="muted">Nothing logged yet.</p>';
-  ss.forEach(s => {
+  ss.forEach(({ s, imp }) => {
+    if (imp) {
+      const shots = imp.clubs.reduce((a, c) => a + c.shots, 0);
+      h += '<div class="item"><div><strong>' + esc(imp.date) + '</strong> Range session' + (imp.minutes ? ', ' + imp.minutes + ' min' : '') + '<br><span class="muted">' +
+        shots + ' shots, ' + imp.clubs.length + ' clubs: ' + esc(imp.clubs.map(c => c.club).join(', ')) + (imp.notes ? '<br>' + esc(imp.notes) : '') + '</span></div>' +
+        '<button class="danger" data-act="delimport" data-id="' + esc(imp.id) + '">Delete</button></div>';
+      return;
+    }
     const d = s.drillId ? drillById(s.drillId) : null;
     h += '<div class="item"><div><strong>' + esc(s.date) + '</strong> ' + esc(LABEL[s.cat]) + ', ' + s.minutes + ' min<br><span class="muted">' +
       (d ? esc(d.name) + ': ' + s.made + '/' + s.attempts : 'Practice time') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span></div>' +
@@ -400,7 +422,8 @@ function clubsView() {
     '<label>Distance (yds)<input type="number" name="dist" inputmode="numeric" min="1" max="450" required></label></div>' +
     '<p class="muted">Use a number you trust: carry from a rangefinder, range markers or a launch monitor. Averages use your last 10 entries for each club.</p>' +
     '<p class="err" id="err-shot"></p><button type="submit" class="primary">Add</button></form></section>';
-  h += '<section class="card"><h2>Your distances</h2><table><thead><tr><th>Club</th><th>Avg</th><th>Median</th><th>Range</th><th>n</th></tr></thead><tbody>';
+  h += rangeCard();
+  h += '<section class="card"><h2>Your logged shots</h2><table><thead><tr><th>Club</th><th>Avg</th><th>Median</th><th>Range</th><th>n</th></tr></thead><tbody>';
   data.settings.bag.forEach(c => {
     const s = clubStats(data.shots, c);
     h += '<tr><td>' + esc(c) + '</td>' + (s.n ? '<td>' + Math.round(s.avg) + '</td><td>' + Math.round(s.med) + '</td><td>' + s.min + '-' + s.max + '</td><td>' + s.n + '</td>' : '<td colspan="4" class="muted">No data</td>') + '</tr>';
@@ -410,6 +433,198 @@ function clubsView() {
   if (!sh.length) h += '<p class="muted">Nothing yet.</p>';
   sh.forEach(s => { h += '<div class="item"><div>' + esc(s.club) + ': <strong>' + s.dist + '</strong> yds <span class="muted">' + esc(s.date) + '</span></div><button class="danger" data-act="delshot" data-id="' + esc(s.id) + '">Delete</button></div>'; });
   return h + '</section>';
+}
+
+/* ---------- range sessions (imported per-club averages) ---------- */
+let rangeClub = '';
+function rangeClubs() {
+  const seen = new Map();
+  data.imports.forEach(i => i.clubs.forEach(c => { const k = RNI.normalizeClub(c.club) || c.club; if (!seen.has(k)) seen.set(k, c.club); }));
+  return Array.from(seen.values()).sort((a, b) => (RNI.clubRank(b) || 0) - (RNI.clubRank(a) || 0));
+}
+function rangeCard() {
+  if (!data.imports.length) return '';
+  const clubs = rangeClubs();
+  const rows = clubs.map(c => ({ club: c, carry: RNI.clubTrend(data.imports, c, 'carry'), total: RNI.clubTrend(data.imports, c, 'total') }));
+  let h = '<section class="card"><h2>Range sessions</h2><p class="muted">Session averages from your imports, shot-weighted over your last 3 sessions with that club. Kept apart from your logged single shots.</p>' +
+    '<table><thead><tr><th>Club</th><th>Carry</th><th>Total</th><th>Shots</th></tr></thead><tbody>';
+  const recent = [];
+  rows.forEach(r => {
+    const t = r.carry || r.total, few = t && t.recentShots < 10;
+    recent.push({ club: r.club, carry: r.carry ? r.carry.recentAvg : null, total: r.total ? r.total.recentAvg : null });
+    h += '<tr><td>' + esc(r.club) + '</td><td>' + (r.carry ? Math.round(r.carry.recentAvg) : '-') + '</td><td>' + (r.total ? Math.round(r.total.recentAvg) : '-') + '</td>' +
+      '<td>' + (t ? t.recentShots : 0) + (few ? ' <span class="pill warnpill" title="Small sample">few</span>' : '') + '</td></tr>';
+  });
+  h += '</tbody></table>';
+  const gaps = RNI.gapping(recent, 'carry').concat(RNI.gapping(recent, 'total'));
+  if (gaps.length) h += '<ul class="flags">' + gaps.map(g => '<li>' + esc(g) + '</li>').join('') + '</ul>';
+  if (rows.some(r => (r.carry || r.total).recentShots < 10)) h += '<p class="muted">"few" = under 10 shots across recent sessions. Those averages can move a lot.</p>';
+  if (!rangeClub || !clubs.includes(rangeClub)) rangeClub = clubs[0];
+  h += '<label>Trend for<select data-act="rangeclub">' + clubs.map(c => '<option' + (c === rangeClub ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
+    '<div id="range-chart">' + rangeChart() + '</div></section>';
+  return h;
+}
+function rangeChart() {
+  let h = '';
+  ['carry', 'total'].forEach(f => {
+    const t = RNI.clubTrend(data.imports, rangeClub, f);
+    if (!t) return;
+    h += '<p class="muted">' + (f === 'carry' ? 'Carry' : 'Total') + ' by session (' + t.sessions + ' session' + (t.sessions > 1 ? 's' : '') + ', ' + t.shots + ' shots)</p>' +
+      lineSvg(t.points.slice(-12).map(p => ({ x: p.date.slice(5), y: p.avg })), { label: rangeClub + ' ' + f, suffix: '' });
+  });
+  return h || '<p class="muted">No data.</p>';
+}
+
+/* ---------- import: screenshots -> review -> save ---------- */
+let imp = null; // { status, screens: [{ name, mode, modeAuto, parsed, error }], date, shotsTotal, minutes, notes, rows: [{club, shots, carry, total}] }
+
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('load ' + src)); document.head.appendChild(s); });
+}
+let ocrWorker = null;
+async function getOcr(onStatus) {
+  if (ocrWorker) return ocrWorker;
+  const base = new URL('vendor/tesseract/', location.href).href;
+  if (!root.Tesseract) { onStatus('Loading the reader (first time only, about 7 MB)...'); await loadScript(base + 'tesseract.min.js'); }
+  onStatus('Starting the reader...');
+  // All files come from this site; nothing is sent anywhere. OEM 1 = LSTM only (smaller download).
+  ocrWorker = await root.Tesseract.createWorker('eng', 1, { workerPath: base + 'worker.min.js', corePath: base, langPath: base + 'lang', gzip: true });
+  return ocrWorker;
+}
+function fileToImage(file) {
+  if (root.createImageBitmap) return createImageBitmap(file).catch(() => viaImg());
+  return viaImg();
+  function viaImg() {
+    return new Promise((res, rej) => { const u = URL.createObjectURL(file), im = new Image(); im.onload = () => { res(im); setTimeout(() => URL.revokeObjectURL(u), 1000); }; im.onerror = () => rej(new Error('image')); im.src = u; });
+  }
+}
+// Crop off the club icons (left) and chevrons (right), grey, enlarge. That took OCR from ~80% to 100% on test screenshots.
+const CROP_L = 0.15, CROP_R = 0.92, TARGET_W = 1400;
+async function readScreenshot(file, worker) {
+  const img = await fileToImage(file);
+  const W = img.width, H = img.height;
+  const orig = document.createElement('canvas'); orig.width = W; orig.height = H;
+  const octx = orig.getContext('2d'); octx.drawImage(img, 0, 0);
+  const cx = Math.round(W * CROP_L), cw = Math.round(W * (CROP_R - CROP_L));
+  const k = Math.min(3, TARGET_W / cw);
+  const c = document.createElement('canvas'); c.width = Math.round(cw * k); c.height = Math.round(H * k);
+  const ctx = c.getContext('2d'); ctx.filter = 'grayscale(1)'; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(orig, cx, 0, cw, H, 0, 0, c.width, c.height);
+  const { data: res } = await worker.recognize(c, {}, { blocks: true, text: true });
+  const lines = [];
+  (res.blocks || []).forEach(b => b.paragraphs.forEach(p => p.lines.forEach(l => lines.push(l))));
+  const parsed = RNI.parseScreen(lines.map(l => l.text));
+  // Which toggle is highlighted? The selected label is drawn in blue; count bluish pixels under each.
+  let mode = null;
+  const tl = lines.find(l => /flat\s*carry/i.test(l.text) && /total\s*dist/i.test(l.text));
+  if (tl) {
+    const blue = word => {
+      const w = tl.words.find(x => new RegExp('^' + word, 'i').test(x.text)); if (!w) return 0;
+      const x0 = Math.round(w.bbox.x0 / k + cx), y0 = Math.round(w.bbox.y0 / k), ww = Math.max(1, Math.round((w.bbox.x1 - w.bbox.x0) / k)), hh = Math.max(1, Math.round((w.bbox.y1 - w.bbox.y0) / k));
+      const px = octx.getImageData(x0, y0, ww, hh).data; let n = 0;
+      for (let i = 0; i < px.length; i += 4) if (px[i + 2] > 140 && px[i + 2] - px[i] > 60) n++;
+      return n / (ww * hh);
+    };
+    const fc = blue('flat') + blue('carry'), td = blue('total') + blue('dist');
+    if (Math.abs(fc - td) > 0.02) mode = fc > td ? 'carry' : 'total';
+  }
+  return { parsed, mode, lines: lines.map(l => l.text) };
+}
+
+async function startImport(files) {
+  imp = { status: 'reading', screens: [], progress: '', date: '', shotsTotal: null, minutes: '', notes: '', rows: [] };
+  view = 'import'; render();
+  const setStatus = s => { imp.progress = s; const e = document.getElementById('imp-progress'); if (e) e.textContent = s; };
+  let worker;
+  try { worker = await getOcr(setStatus); }
+  catch (e) { imp.status = 'review'; imp.error = 'The screenshot reader could not load. Connect to the internet once so it can download, or enter the numbers by hand below.'; addBlankRows(); render(); return; }
+  for (let i = 0; i < files.length; i++) {
+    setStatus('Reading screenshot ' + (i + 1) + ' of ' + files.length + '...');
+    try { const r = await readScreenshot(files[i], worker); imp.screens.push({ name: files[i].name, mode: r.mode || 'carry', modeAuto: !!r.mode, parsed: r.parsed }); }
+    catch (e) { imp.screens.push({ name: files[i].name, mode: 'carry', modeAuto: false, parsed: { rows: [], skipped: [] }, error: true }); }
+  }
+  remerge(); imp.status = 'review'; render();
+}
+function remerge() {
+  const m = RNI.mergeScreens(imp.screens.map(s => Object.assign({ mode: s.mode }, s.parsed)));
+  imp.date = m.date || imp.date || todayStr();
+  imp.shotsTotal = m.shotsTotal;
+  imp.mergeIssues = m.issues;
+  imp.rows = m.clubs.map(c => ({ club: RNI.matchBag(c.club, data.settings.bag), shots: c.shots, carry: c.carry, total: c.total, conflict: c.conflict }));
+  if (!imp.rows.length) addBlankRows();
+}
+function addBlankRows() { for (let i = 0; i < 3; i++) imp.rows.push({ club: '', shots: null, carry: null, total: null }); }
+
+function clubChoices(current) {
+  const list = data.settings.bag.slice();
+  if (current && !list.some(b => (RNI.normalizeClub(b) || b) === (RNI.normalizeClub(current) || current))) list.unshift(current);
+  return '<option value="">Club...</option>' + list.map(b => '<option' + (b === current ? ' selected' : '') + '>' + esc(b) + '</option>').join('');
+}
+function importView() {
+  if (!imp) { view = 'practice'; return practiceView(); }
+  if (imp.status === 'reading') return '<section class="card"><h2>Reading screenshots</h2><p id="imp-progress">' + esc(imp.progress || 'Starting...') + '</p><p class="muted">This stays on your phone.</p></section>';
+  const v = x => x == null ? '' : esc(x);
+  let h = '<section class="card"><h2>Check before saving</h2>';
+  if (imp.error) h += '<div class="banner warn">' + esc(imp.error) + '</div>';
+  if (imp.screens.length) {
+    h += '<p class="muted">Each screenshot shows either Flat Carry or Total Distance. Fix any that are wrong.</p>';
+    imp.screens.forEach((s, i) => {
+      h += '<div class="row shotrow"><span>' + (i + 1) + '. ' + (s.error ? 'Could not read' : s.parsed.rows.length + ' rows') + (s.modeAuto ? '' : ' <span class="pill warnpill">check</span>') + '</span>' +
+        '<select data-act="impmode" data-i="' + i + '"><option value="carry"' + (s.mode === 'carry' ? ' selected' : '') + '>Flat Carry</option><option value="total"' + (s.mode === 'total' ? ' selected' : '') + '>Total Distance</option></select></div>';
+    });
+  }
+  h += '<form data-form="import"><label>Session date<input type="date" name="date" value="' + v(imp.date) + '" required></label>' +
+    '<p class="muted">Check the date. The detail screen can show a different day than the session list, e.g. for evening sessions.</p>' +
+    '<div class="row"><label>Minutes (optional)<input type="number" name="minutes" inputmode="numeric" min="0" value="' + v(imp.minutes) + '"></label>' +
+    '<label>Total shots on screen<input type="number" name="shotsTotal" inputmode="numeric" min="0" value="' + v(imp.shotsTotal) + '"></label></div>' +
+    '<div class="tablewrap"><table class="edit"><thead><tr><th>Club</th><th>Shots</th><th>Carry</th><th>Total</th><th></th></tr></thead><tbody>';
+  imp.rows.forEach((r, i) => {
+    h += '<tr' + (r.conflict ? ' class="conflict"' : '') + '><td><select name="club' + i + '">' + clubChoices(r.club) + '</select></td>' +
+      '<td><input type="number" inputmode="numeric" min="1" name="shots' + i + '" value="' + v(r.shots) + '"></td>' +
+      '<td><input type="number" inputmode="numeric" min="1" name="carry' + i + '" value="' + v(r.carry) + '"></td>' +
+      '<td><input type="number" inputmode="numeric" min="1" name="total' + i + '" value="' + v(r.total) + '"></td>' +
+      '<td><button type="button" class="danger small" data-act="improw-del" data-i="' + i + '" aria-label="Remove row">&times;</button></td></tr>';
+  });
+  h += '</tbody></table></div><button type="button" data-act="improw-add">Add row</button>' +
+    '<label>Notes<textarea name="notes" rows="2" maxlength="400">' + v(imp.notes) + '</textarea></label>' +
+    '<div id="imp-checks">' + importChecks() + '</div>' +
+    '<button type="submit" class="primary">Save session</button> <button type="button" data-act="impcancel">Cancel</button></form></section>';
+  return h;
+}
+function readImportForm(f) {
+  const n = name => { const x = f.elements[name]; if (!x || x.value === '') return null; const y = parseFloat(x.value); return Number.isFinite(y) ? Math.round(y) : null; };
+  imp.date = f.elements.date.value; imp.minutes = f.elements.minutes.value; imp.notes = f.elements.notes.value;
+  imp.shotsTotal = n('shotsTotal');
+  imp.rows = imp.rows.map((r, i) => ({ club: f.elements['club' + i].value, shots: n('shots' + i), carry: n('carry' + i), total: n('total' + i), conflict: r.conflict }));
+}
+function candidate() {
+  return { date: imp.date, shotsTotal: imp.shotsTotal, clubs: imp.rows.filter(r => r.club || r.shots || r.carry || r.total).map(r => ({ club: r.club, shots: r.shots || 0, carry: r.carry, total: r.total })) };
+}
+function importChecks() {
+  const s = candidate();
+  const list = (imp.mergeIssues || []).map(m => ({ level: 'warn', msg: m })).concat(RNI.checkSession(s));
+  const dup = RNI.findDuplicate(data.imports, s);
+  if (dup) list.unshift({ level: 'warn', msg: dup.level === 'exact' ? 'This looks like a session you already imported (' + dup.imp.date + '). Saving would count it twice.' : 'You already have a range session on ' + dup.imp.date + '. Save only if this is a different session.' });
+  if (!isDay(s.date)) list.unshift({ level: 'warn', msg: 'Pick a date.' });
+  else if (s.date > todayStr()) list.unshift({ level: 'warn', msg: 'The date is in the future.' });
+  if (!list.length) return '<p class="ok">Everything adds up.</p>';
+  return '<ul class="flags">' + list.map(x => '<li class="' + x.level + '">' + esc(x.msg) + '</li>').join('') + '</ul>';
+}
+function submitImport(f) {
+  readImportForm(f);
+  const s = candidate();
+  if (!isDay(s.date)) return alert('Pick a date.');
+  if (!s.clubs.length || s.clubs.some(c => !c.club || !(c.shots > 0) || (c.carry == null && c.total == null))) return alert('Each row needs a club, shots, and a carry or total distance. Remove empty rows.');
+  const added = [];
+  s.clubs.forEach(c => {
+    if (!data.settings.bag.some(b => (RNI.normalizeClub(b) || b) === (RNI.normalizeClub(c.club) || c.club))) {
+      data.settings.bag.push(c.club); added.push(c.club);
+    }
+  });
+  if (added.length) data.settings.bag.sort((a, b) => (RNI.clubRank(b) == null ? -1 : RNI.clubRank(b)) - (RNI.clubRank(a) == null ? -1 : RNI.clubRank(a)));
+  data.imports.push({ id: uid(), date: s.date, source: 'screenshot', created: new Date().toISOString(), minutes: Math.max(0, num(imp.minutes)), shotsTotal: s.shotsTotal, notes: imp.notes.trim(), clubs: s.clubs });
+  if (save()) notice = 'Range session saved.' + (added.length ? ' Added to your bag: ' + added.join(', ') + '. Edit the bag in Settings if needed.' : '');
+  imp = null; view = 'clubs'; render();
 }
 
 function settingsView() {
@@ -428,9 +643,9 @@ function settingsView() {
 }
 
 function render() {
-  const views = { home: homeView, rounds: roundsView, practice: practiceView, clubs: clubsView, settings: settingsView };
+  const views = { home: homeView, rounds: roundsView, practice: practiceView, clubs: clubsView, settings: settingsView, import: importView };
   $app.innerHTML = (notice ? '<div class="banner warn">' + esc(notice) + '</div>' : '') + (views[view] || homeView)();
-  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === (view === 'import' ? 'practice' : view)));
   notice = '';
   window.scrollTo(0, 0);
 }
@@ -515,18 +730,29 @@ function submitGoals(form) {
 document.addEventListener('submit', e => {
   const f = e.target.closest('form[data-form]'); if (!f) return;
   e.preventDefault();
-  ({ round: submitRound, session: submitSession, shot: submitShot, goals: submitGoals }[f.dataset.form] || (() => {}))(f);
+  ({ round: submitRound, session: submitSession, shot: submitShot, goals: submitGoals, import: submitImport }[f.dataset.form] || (() => {}))(f);
 });
 
 document.addEventListener('click', e => {
   const nav = e.target.closest('nav button');
-  if (nav) { view = nav.dataset.view; prefill = {}; render(); return; }
+  if (nav) {
+    if (view === 'import' && imp && imp.status === 'review' && !confirm('Leave without saving this range session?')) return;
+    view = nav.dataset.view; prefill = {}; imp = null; render(); return;
+  }
   const b = e.target.closest('[data-act]'); if (!b || b.tagName === 'SELECT' || b.tagName === 'INPUT') return;
   const act = b.dataset.act;
   if (act === 'goto') { view = b.dataset.view; render(); }
   else if (act === 'logdrill') { prefill = { session: { drillId: b.dataset.drill } }; view = 'practice'; render(); }
   else if (act === 'delround') { if (confirm('Delete this round?')) { data.rounds = data.rounds.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'delsession') { if (confirm('Delete this session?')) { data.sessions = data.sessions.filter(r => r.id !== b.dataset.id); save(); render(); } }
+  else if (act === 'manualimport') { imp = { status: 'review', screens: [], date: todayStr(), shotsTotal: null, minutes: '', notes: '', rows: [] }; addBlankRows(); view = 'import'; render(); }
+  else if (act === 'improw-add' || act === 'improw-del') {
+    const f = b.closest('form'); readImportForm(f);
+    if (act === 'improw-add') imp.rows.push({ club: '', shots: null, carry: null, total: null }); else imp.rows.splice(+b.dataset.i, 1);
+    const y = window.scrollY; render(); window.scrollTo(0, y);
+  }
+  else if (act === 'impcancel') { if (confirm('Discard this range session?')) { imp = null; view = 'practice'; render(); } }
+  else if (act === 'delimport') { if (confirm('Delete this range session?')) { data.imports = data.imports.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'delshot') { data.shots = data.shots.filter(r => r.id !== b.dataset.id); save(); render(); }
   else if (act === 'exportjson') {
     const day = todayStr();
@@ -541,7 +767,8 @@ document.addEventListener('click', e => {
     saveFiles([
       { name: 'rounds.csv', text: toCSV(data.rounds, ['date', 'course', 'holes', 'score', 'par', 'putts', 'threePutts', 'penalties', 'fwHit', 'fwTotal', 'gir', 'udMade', 'udAtt', 'notes']), type: 'text/csv' },
       { name: 'practice.csv', text: toCSV(data.sessions, ['date', 'cat', 'minutes', 'drillId', 'made', 'attempts', 'notes']), type: 'text/csv' },
-      { name: 'distances.csv', text: toCSV(data.shots, ['date', 'club', 'dist']), type: 'text/csv' }
+      { name: 'distances.csv', text: toCSV(data.shots, ['date', 'club', 'dist']), type: 'text/csv' },
+      { name: 'range-sessions.csv', text: toCSV([].concat.apply([], data.imports.map(i => i.clubs.map(c => ({ date: i.date, club: c.club, shots: c.shots, carry: c.carry, total: c.total, minutes: i.minutes, notes: i.notes })))), ['date', 'club', 'shots', 'carry', 'total', 'minutes', 'notes']), type: 'text/csv' }
     ]);
   }
   else if (act === 'wipe') { if (confirm('Erase all rounds, practice and distances on this device? Export a backup first.') && confirm('This cannot be undone. Erase everything?')) { data = defaults(); save(); view = 'home'; render(); } }
@@ -554,6 +781,14 @@ document.addEventListener('change', e => {
   else if (t.dataset && t.dataset.act === 'catchange') {
     const sel = t.form.elements.drillId; if (sel) sel.innerHTML = drillOptions(t.value, null);
   }
+  else if (t.dataset && t.dataset.act === 'rangeclub') { rangeClub = t.value; const c = document.getElementById('range-chart'); if (c) c.innerHTML = rangeChart(); }
+  else if (t.dataset && t.dataset.act === 'shots' && t.files && t.files.length) { const files = Array.from(t.files); t.value = ''; startImport(files); }
+  else if (t.dataset && t.dataset.act === 'impmode') {
+    const f = document.querySelector('form[data-form=import]'); if (f) readImportForm(f);
+    imp.screens[+t.dataset.i].mode = t.value; imp.screens[+t.dataset.i].modeAuto = true;
+    const keep = { date: imp.date, minutes: imp.minutes, notes: imp.notes }; remerge(); Object.assign(imp, keep); render();
+  }
+  else if (t.form && t.form.dataset.form === 'import') { readImportForm(t.form); const c = document.getElementById('imp-checks'); if (c) c.innerHTML = importChecks(); }
   else if (t.dataset && t.dataset.act === 'import' && t.files && t.files[0]) {
     const file = t.files[0], rd = new FileReader();
     t.value = ''; // so picking the same file again still fires "change"
@@ -568,9 +803,21 @@ document.addEventListener('change', e => {
   }
 });
 
+// Live re-check while typing in the review table, without re-rendering (keeps focus).
+document.addEventListener('input', e => {
+  const f = e.target.form;
+  if (f && f.dataset.form === 'import' && imp) { readImportForm(f); const c = document.getElementById('imp-checks'); if (c) c.innerHTML = importChecks(); }
+});
+
 /* ---------- boot ---------- */
-load();
-render();
+function boot() { load(); render(); }
+if (RNI) boot();
+else {
+  const sc = document.createElement('script'); sc.src = 'import.js';
+  sc.onload = () => { RNI = root.RNImport; boot(); };
+  sc.onerror = () => { $app.innerHTML = '<div class="banner warn">Part of the app did not load. Check your connection and reopen the app.</div>'; };
+  document.head.appendChild(sc);
+}
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
 

@@ -84,12 +84,12 @@ assert.strictEqual(proto.sessions[0].made, 10);
 assert.strictEqual(RN.minutesByCat([{ date: '2026-11-26', cat: 'toString', minutes: 5 }], 14, new Date(2026, 10, 27)).toString, Object.prototype.toString);
 
 // sanitize keeps sections it doesn't know (data from a newer version) and round-trips an old backup unchanged
-const future = RN.sanitize({ rounds: [], imports: [{ id: 'i1', club: '7 Iron' }] });
-assert.deepStrictEqual(future.imports, [{ id: 'i1', club: '7 Iron' }]);
+const future = RN.sanitize({ rounds: [], swings: [{ id: 'w1', club: '7 Iron' }] });
+assert.deepStrictEqual(future.swings, [{ id: 'w1', club: '7 Iron' }]);
 const oldBackup = { v: 1, settings: { bag: ['Driver', 'PW'], goals: { putts: 36, threePutts: 2, penalties: 2, firPct: 50, girPct: 20, scramblePct: 25 } },
   rounds: [round({ id: 'r1' })], sessions: [{ id: 's1', date: '2026-11-02', cat: 'chipping', minutes: 20, drillId: 'c6', made: 4, attempts: 10, notes: 'made-up' }],
   shots: [{ id: 'h1', date: '2026-11-03', club: 'PW', dist: 95 }], lastBackup: '2026-11-03' };
-assert.deepStrictEqual(RN.sanitize(JSON.parse(JSON.stringify(oldBackup))), oldBackup);
+assert.deepStrictEqual(RN.sanitize(JSON.parse(JSON.stringify(oldBackup))), Object.assign({}, oldBackup, { imports: [] }));
 
 // dates
 assert.ok(RN.isDay('2026-11-29')); assert.ok(!RN.isDay('')); assert.ok(!RN.isDay('11/29/2026'));

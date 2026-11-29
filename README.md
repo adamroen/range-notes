@@ -11,8 +11,16 @@ Live: https://adamroen.github.io/range-notes/
 4. Always open it from the home-screen icon. The home-screen app has its own storage, separate from Safari tabs.
 5. Settings tab -> Export backup now and then, and save it to iCloud Drive or your PC. Data that lives only on the phone is lost if the app is removed or the phone is wiped.
 
+## Range session import
+Practice tab -> Import a range session -> choose screenshots of a range app's per-club summary screen (club, shots, average yards). Include both the Flat Carry and Total Distance views to get both numbers; overlapping rows from scrolled screenshots are merged.
+- Read on the phone with Tesseract.js (`vendor/tesseract/`, ~7 MB, downloaded once, then works offline). Screenshots are not stored.
+- Always shows an editable review table first, with checks: shot counts vs the screen's total, carry longer than total, conflicting rows, small samples, odd gapping, duplicate imports, and the date.
+- Saved as `imports` (per-club session averages). They are kept apart from single-shot distances, so they never feed medians or ranges.
+- "Enter a range session by hand" is the fallback.
+- Accuracy: on one real session (4 screenshots, both views), all 24 values plus date and shot total were read correctly. That is one session; more are needed before trusting a rate.
+
 ## Updates
-`sw.js` caches the app for offline use at the range. When any app file changes, bump `CACHE` in `sw.js` (e.g. `range-notes-v3`). The app loads from the network first (3 s timeout), so a reopen picks up new versions.
+`sw.js` caches the app for offline use at the range. When any app file changes, bump `CACHE` in `sw.js` (e.g. `range-notes-v5`). Bump `VENDOR` only when `vendor/` files change. The app loads from the network first (3 s timeout), so a reopen picks up new versions.
 
 ## Data compatibility
 Saved data and backups use the `rangenotes.v1` format. `sanitize()` must keep accepting every older backup; top-level sections it doesn't know are kept, so an older cached copy of the app never drops newer data.
@@ -21,4 +29,4 @@ Saved data and backups use the `rangenotes.v1` format. `sanitize()` must keep ac
 Never commit screenshots, videos, backups or CSV exports (see `.gitignore`). Tests use made-up data.
 
 ## Tests
-`node tests/logic.test.js`
+`node tests/logic.test.js && node tests/import.test.js`

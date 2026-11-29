@@ -1,6 +1,9 @@
-// Bump CACHE whenever any file below changes, so phones drop the old copy.
-const CACHE = 'range-notes-v3';
-const FILES = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+// Bump CACHE whenever any app file changes, so phones drop the old copy.
+// vendor/tesseract/* (~7 MB) is not precached. It goes in its own cache the first time an import runs,
+// and survives app updates. Change VENDOR only when those files change.
+const CACHE = 'range-notes-v4';
+const VENDOR = 'rn-vendor-tesseract-5.1.1';
+const FILES = ['./', 'index.html', 'import.js', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 // At the range a weak signal can leave a request hanging. Give the network this long, then use the cache.
 const NET_TIMEOUT_MS = 3000;
 
@@ -8,7 +11,7 @@ self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('range-notes-') && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => (k.startsWith('range-notes-') && k !== CACHE) || (k.startsWith('rn-vendor-') && k !== VENDOR)).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 function fromCache(req) {
@@ -19,6 +22,11 @@ function fromCache(req) {
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  // Big, versioned third-party files: cache first.
+  if (new URL(req.url).pathname.includes('/vendor/')) {
+    e.respondWith(caches.open(VENDOR).then(c => c.match(req, { ignoreSearch: true }).then(hit => hit || fetch(req).then(res => { if (res.ok) c.put(req, res.clone()); return res; }))));
+    return;
+  }
   e.respondWith(new Promise(resolve => {
     let done = false;
     const finish = r => { if (!done && r) { done = true; resolve(r); } };
