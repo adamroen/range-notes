@@ -88,3 +88,7 @@ label.check input { width: auto; margin: 0; }
 .tips { padding-left: 18px; font-size: 14px; }
 .btncol { display: flex; flex-direction: column; gap: 4px; }
 .btncol button { margin: 0; padding: 6px 10px; font-size: 14px; }
+.swtabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+.swtabs button { margin: 0; padding: 6px 12px; min-width: 40px; }
+.swtabs button.on { background: var(--green); color: var(--green-ink); border-color: var(--green); font-weight: 700; }
+.swtabs button.bad { opacity: 0.5; }

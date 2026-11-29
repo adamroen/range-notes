@@ -661,7 +661,7 @@ function submitImport(f) {
 let sw = null; // { status, progress, club, angleChoice, twice, frames, W, H, result, result2, keyImgs, angle, error, notes }
 let swShow = null; // id of a saved swing whose stick figures are open
 // Local testing only: lets a developer read the last analysis from the console. Not active on the live site.
-if (typeof location !== 'undefined' && /^(localhost|127.0.0.1)$/.test(location.hostname)) root.__rnSwing = () => sw;
+if (typeof location !== 'undefined' && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) { root.__rnSwing = () => sw; root.__rnAnalyzeUrl = (url, o) => { view = 'swing'; sw = Object.assign({ status: 'idle', club: '7 Iron', angleChoice: 'auto', twice: false, slow: 'auto' }, o || {}); return startSwing(url); }; }
 
 let poseLm = null;
 async function getPose(onStatus) {
@@ -690,9 +690,10 @@ function openVideo(file) {
     v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'auto';
     v.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;';
     document.body.appendChild(v);
-    const url = URL.createObjectURL(file);
-    v.onloadeddata = async () => { try { await v.play(); } catch (e) {} v.pause(); res({ v, close: () => { v.removeAttribute('src'); v.load(); v.remove(); URL.revokeObjectURL(url); } }); };
-    v.onerror = () => { v.remove(); URL.revokeObjectURL(url); rej(new Error('This video could not be opened.')); };
+    const own = typeof file !== 'string', url = own ? URL.createObjectURL(file) : file;
+    const drop = () => { if (own) URL.revokeObjectURL(url); };
+    v.onloadeddata = async () => { try { await v.play(); } catch (e) {} v.pause(); res({ v, close: () => { v.removeAttribute('src'); v.load(); v.remove(); drop(); } }); };
+    v.onerror = () => { v.remove(); drop(); rej(new Error('This video could not be opened. If it is H.265 (HEVC), try it on the iPhone, or export as H.264.')); };
     v.src = url;
   });
 }
@@ -717,24 +718,36 @@ async function sampleFrames(v, lm, t0, t1, step, onStep) {
   }
   return { frames: out, W: cv.width, H: cv.height };
 }
-// Coarse pass at 10 per second to find the swing, then 60 per second around it.
-async function runPose(file, onStatus) {
+// Quick pass over the whole video to find every swing, then a detailed pass (60 per real second) around each.
+// opts.factor: slow-motion factor if known (1 = normal speed); otherwise worked out from the swings.
+async function runPose(file, onStatus, opts) {
+  opts = opts || {};
   const lm = await getPose(onStatus);
   onStatus('Opening the video...');
   const { v, close } = await openVideo(file);
   try {
-    if (!(v.duration > 0)) throw new Error('This video has no length.');
-    if (v.duration > 60) throw new Error('The video is ' + Math.round(v.duration) + ' s long. Trim it to one swing (under 60 s) in Photos first.');
-    const coarse = await sampleFrames(v, lm, 0, v.duration, 0.1, t => onStatus('Finding the swing... ' + Math.round(100 * t / v.duration) + '%'));
-    const ph = RNS.detectPhases(coarse.frames);
-    // Window from ~1.8 s before the fastest hand movement to ~1 s after.
-    const hy = coarse.frames.map(f => f.lm ? (f.lm[15][1] + f.lm[16][1]) / 2 : null);
-    let best = -1, bestV = 0;
-    for (let i = 1; i < hy.length; i++) if (hy[i] != null && hy[i - 1] != null && Math.abs(hy[i] - hy[i - 1]) > bestV) { bestV = Math.abs(hy[i] - hy[i - 1]); best = i; }
-    const tc = ph.ok ? ph.t.impact : best >= 0 ? coarse.frames[best].t : v.duration / 2;
-    const t0 = Math.max(0, tc - 2.6), t1 = Math.min(v.duration, tc + 1.0);
-    const fine = await sampleFrames(v, lm, t0, t1, 1 / 60, t => onStatus('Measuring... ' + Math.round(100 * (t - t0) / (t1 - t0)) + '%'));
-    return Object.assign(fine, { duration: v.duration, video: v, close });
+    const dur = v.duration;
+    if (!(dur > 0)) throw new Error('This video has no length.');
+    if (dur > 600) throw new Error('The video is ' + Math.round(dur / 60) + ' minutes long. Trim it to under 10 minutes first.');
+    const step = dur > 150 ? 0.2 : 0.1;
+    const coarse = await sampleFrames(v, lm, 0, dur, step, t => onStatus('Finding swings... ' + Math.round(100 * t / dur) + '%'));
+    let wins = RNS.findSwings(coarse.frames, { factor: opts.factor });
+    if (!wins.length) {
+      // No clear hands-over-shoulders swing (short clip, half swing): fall back to the biggest hand movement.
+      const f = opts.factor || 1, hy = coarse.frames.map(fr => fr.lm ? (fr.lm[15][1] + fr.lm[16][1]) / 2 : null);
+      let best = -1, bestV = 0;
+      for (let i = 1; i < hy.length; i++) if (hy[i] != null && hy[i - 1] != null && Math.abs(hy[i] - hy[i - 1]) > bestV) { bestV = Math.abs(hy[i] - hy[i - 1]); best = i; }
+      const tc = best >= 0 ? coarse.frames[best].t : dur / 2;
+      wins = [{ start: Math.max(0, tc - 2.6 * f), end: Math.min(dur, tc + 1.0 * f), factor: f, fallback: true }];
+    }
+    wins = wins.slice(0, 20);
+    const swings = [];
+    for (let k = 0; k < wins.length; k++) {
+      const w = wins[k];
+      const fine = await sampleFrames(v, lm, w.start, w.end, w.factor / 60, t => onStatus('Measuring swing ' + (k + 1) + ' of ' + wins.length + '... ' + Math.round(100 * (t - w.start) / (w.end - w.start)) + '%'));
+      swings.push({ raw: fine.frames, factor: w.factor, win: w });
+    }
+    return { swings, W: coarse.W, H: coarse.H, duration: dur, coarseN: coarse.frames.length, video: v, close };
   } catch (e) { close(); throw e; }
 }
 
@@ -769,44 +782,66 @@ function stickImage(pose, aspect) { // saved pose only, on a blank background
 }
 
 async function startSwing(file) {
-  const club = sw.club, angleChoice = sw.angleChoice, twice = sw.twice;
-  sw = { status: 'working', progress: 'Starting...', club, angleChoice, twice };
+  const keep = { club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice, slow: sw.slow || 'auto' };
+  sw = Object.assign({ status: 'working', progress: 'Starting...' }, keep);
   render();
   const setStatus = s => { sw.progress = s; const e = document.getElementById('sw-progress'); if (e) e.textContent = s; };
   let run;
   try {
     const t0 = performance.now();
-    run = await runPose(file, setStatus);
-    if (twice) {
-      setStatus('Second run for the repeatability check...');
-      const again = await sampleFrames(run.video, poseLm, run.frames[0].t, run.frames[run.frames.length - 1].t, 1 / 60, t => setStatus('Second run... ' + Math.round(100 * (t - run.frames[0].t) / (run.frames[run.frames.length - 1].t - run.frames[0].t)) + '%'));
-      sw.frames2 = again.frames;
+    run = await runPose(file, setStatus, { factor: sw.slow === 'auto' ? null : +sw.slow });
+    sw.W = run.W; sw.H = run.H; sw.duration = run.duration;
+    const toItems = f => run.swings.map(x => {
+      const real = RNS.toRealTime(x.raw, f);
+      return { factor: f, fps: RNS.estimateFps(real), frames: RNS.dedupe(real), fallback: !!x.win.fallback };
+    });
+    sw.swings = toItems(run.swings.length ? run.swings[0].factor : 1);
+    if (sw.slow === 'auto') {
+      const f = RNS.refineFactor(sw.swings, fr => RNS.analyze(fr, {}));
+      if (f !== sw.swings[0].factor) sw.swings = toItems(f);
     }
-    sw.fps = RNS.estimateFps(run.frames);
-    if (sw.frames2) sw.frames2 = RNS.dedupe(sw.frames2);
-    sw.frames = RNS.dedupe(run.frames); sw.W = run.W; sw.H = run.H; sw.secs = Math.round((performance.now() - t0) / 100) / 10;
-    const addrGuess = RNS.detectPhases(run.frames);
-    sw.detected = addrGuess.ok ? RNS.detectAngle(run.frames[addrGuess.address]) : null;
-    sw.angle = angleChoice === 'auto' ? sw.detected : angleChoice;
+    if (sw.twice && sw.swings.length) {
+      const w = run.swings[0].win;
+      setStatus('Second run of swing 1 for the repeatability check...');
+      const again = await sampleFrames(run.video, poseLm, w.start, w.end, w.factor / 60, t => setStatus('Second run... ' + Math.round(100 * (t - w.start) / (w.end - w.start)) + '%'));
+      sw.swings[0].frames2 = RNS.dedupe(RNS.toRealTime(again.frames, w.factor));
+    }
+    // camera angle: from the first swing whose address is found
+    sw.detected = null;
+    for (const x of sw.swings) { const ph = RNS.detectPhases(x.frames); if (ph.ok) { sw.detected = RNS.detectAngle(x.frames[ph.address]); break; } }
+    sw.angle = sw.angleChoice === 'auto' ? sw.detected : sw.angleChoice;
     swAnalyze();
-    setStatus('Drawing key frames...');
-    const ph = sw.result.phases;
-    sw.keyImgs = ph.ok ? [] : null;
-    if (ph.ok) for (const [name, i, t] of [['Address', ph.address, ph.t.address], ['Top', ph.top, ph.t.top], ['Impact', ph.impact, ph.t.impact]]) {
-      sw.keyImgs.push({ name, t: Math.round((t - run.frames[0].t) * 100) / 100, src: await keyImage(run.video, run.frames[i].t, run.frames[i], run.W, run.H) });
+    sw.swings = RNS.uniqueSwings(sw.swings);
+    if (!sw.swings.length) throw new Error('No full swing found. Check the whole body is in frame and the video includes a full swing.');
+    for (let k = 0; k < sw.swings.length; k++) {
+      const x = sw.swings[k], ph = x.result.phases;
+      setStatus('Drawing key frames ' + (k + 1) + ' of ' + sw.swings.length + '...');
+      x.keyImgs = null;
+      if (!ph.ok) continue;
+      x.keyImgs = [];
+      for (const [name, i, t] of [['Address', ph.address, ph.t.address], ['Top', ph.top, ph.t.top], ['Impact', ph.impact, ph.t.impact]]) {
+        const fr = x.frames[i];
+        x.keyImgs.push({ name, t: Math.round((t - x.frames[0].t) * 100) / 100, src: await keyImage(run.video, fr.tv != null ? fr.tv : fr.t, fr, run.W, run.H) });
+      }
+      x.videoT = Math.round((x.frames[ph.address].tv != null ? x.frames[ph.address].tv : x.frames[ph.address].t) * 10) / 10;
     }
+    sw.sel = Math.max(0, sw.swings.findIndex(x => x.result.phases.ok));
+    sw.secs = Math.round((performance.now() - t0) / 100) / 10;
     sw.status = 'result';
   } catch (e) {
     sw.status = 'error'; sw.error = (e && e.message) || 'Something went wrong.';
-    if (/fetch|import|load|network/i.test(sw.error)) sw.error = 'The pose model could not load. Connect to the internet once so it can download, then try again.';
+    if (/fetch|import|failed to load|network/i.test(sw.error)) sw.error = 'The pose model could not load. Connect to the internet once so it can download, then try again.';
   } finally { if (run) run.close(); }
   if (view === 'swing') render();
 }
 function swAnalyze() {
   const hand = data.settings.hand === 'L' ? 'L' : 'R';
-  sw.result = RNS.analyze(sw.frames, { angle: sw.angle, hand, fps: sw.fps });
-  sw.result2 = sw.frames2 ? RNS.analyze(sw.frames2, { angle: sw.angle, hand, fps: sw.fps }) : null;
+  sw.swings.forEach(x => {
+    x.result = RNS.analyze(x.frames, { angle: sw.angle, hand, fps: x.fps });
+    x.result2 = x.frames2 ? RNS.analyze(x.frames2, { angle: sw.angle, hand, fps: x.fps }) : null;
+  });
 }
+const curSwing = () => sw && sw.swings ? sw.swings[sw.sel] : null;
 
 const fmtIn = pct => pct == null ? '-' : (Math.abs(pct * RNS.TORSO_IN / 100) < 0.05 ? '0' : (pct * RNS.TORSO_IN / 100).toFixed(1)) + ' in';
 function metricLines(m, angle, hand) {
@@ -818,7 +853,8 @@ function metricLines(m, angle, hand) {
     let body;
     if (!x || !x.ok) body = '<span class="cant">Can\'t tell</span> <span class="muted">' + esc(x ? x.reason : '') + '</span>';
     else if (k === 'tempo') body = 'Backswing ' + x.backswing.toFixed(2) + ' s, downswing ' + x.downswing.toFixed(2) + ' s. Ratio <strong>' + x.ratio.toFixed(1) + ' : 1</strong>' + (x.ratioPm != null ? ' <span class="muted">(± ' + x.ratioPm.toFixed(1) + ')</span>' : '') +
-      (x.fps && x.fps < 50 ? '<br><span class="cant">' + x.fps + ' fps video</span> <span class="muted">Timing is only known to 1/' + x.fps + ' s. Record at 60 fps for tempo.</span>' : '');
+      (x.fps && x.fps < 50 ? '<br><span class="cant">' + x.fps + ' fps video</span> <span class="muted">Timing is only known to 1/' + x.fps + ' s. Record at 60 fps for tempo.</span>' : '') +
+      '<br><span class="muted small">Backswing timing starts once your hands have clearly moved, not at the first inch of takeaway (that moment cannot be pinned down reliably from body points). So the ratio reads lower than the 3:1 often quoted. Compare it with your own swings, not with that number.</span>';
     else if (k === 'head') body = 'By the top: ' + dir(x.sideTop, side) + '. At impact: ' + dir(x.sideImpact, side) + ', ' + (Math.abs(x.downImpact) < 0.5 ? 'same height' : fmtIn(Math.abs(x.downImpact)) + (x.downImpact > 0 ? ' lower' : ' higher')) + '.';
     else if (k === 'hips') body = 'By the top: ' + dir(x.top, side) + '. At impact: ' + dir(x.impact, side) + '.';
     else if (k === 'spine') body = 'Forward bend ' + x.address + '° at address, ' + x.top + '° at top, ' + x.impact + '° into impact: <strong>' + (x.changeImpact > 0 ? '+' : '') + x.changeImpact + '°</strong>' + (x.changeImpact < -3 ? ' (stood up)' : x.changeImpact > 3 ? ' (bent over more)' : '') +
@@ -838,13 +874,24 @@ function compareTable(metrics, club, angle) {
   return '<p class="muted">Compared with your ' + st.n + ' baseline swing' + (st.n > 1 ? 's' : '') + ' (' + esc(club) + ', ' + (angle === 'dtl' ? 'down-the-line' : 'face-on') + '). "Different" = outside your usual spread and big enough to matter.</p>' +
     '<table><thead><tr><th>Measure</th><th>This</th><th>Baseline</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
 }
-function repeatTable() {
-  const d = RNS.diffRuns(sw.result.metrics, sw.result2.metrics), keys = Object.keys(d);
+function repeatTable(x) {
+  const d = RNS.diffRuns(x.result.metrics, x.result2.metrics), keys = Object.keys(d);
   if (!keys.length) return '';
   const worst = keys.filter(k => d[k] != null && d[k] > RNS.ACT[k] / 2);
-  return '<h3>Repeatability: same video, two runs</h3><table><thead><tr><th>Measure</th><th>Difference</th></tr></thead><tbody>' +
+  return '<h3>Repeatability: same swing, two runs</h3><table><thead><tr><th>Measure</th><th>Difference</th></tr></thead><tbody>' +
     keys.map(k => '<tr><td>' + esc(RNS.FLAT_LABEL[k]) + '</td><td>' + (d[k] == null ? 'only one run measured it' : d[k]) + '</td></tr>').join('') + '</tbody></table>' +
-    '<p class="muted">' + (worst.length ? 'Not repeatable enough: ' + worst.map(k => RNS.FLAT_LABEL[k]).join(', ') + '.' : 'Both runs agree. Next test: several similar swings.') + '</p>';
+    '<p class="muted">' + (worst.length ? 'Not repeatable enough: ' + worst.map(k => RNS.FLAT_LABEL[k]).join(', ') + '.' : 'Both runs agree.') + '</p>';
+}
+// How much the swings in this one video differ from each other: the "similar swings" test.
+function spreadTable() {
+  const ok = sw.swings.filter(x => x.result.phases.ok);
+  if (ok.length < 2) return '';
+  const st = RNS.baselineStats(ok.map(x => ({ baseline: true, club: 'x', angle: sw.angle, metrics: x.result.metrics })), 'x', sw.angle);
+  const keys = Object.keys(st.metrics); if (!keys.length) return '';
+  return '<h3>Across these ' + ok.length + ' swings</h3><table><thead><tr><th>Measure</th><th>Average</th><th>Spread (±1 SD)</th></tr></thead><tbody>' +
+    keys.map(k => { const m = st.metrics[k]; return '<tr><td>' + esc(RNS.FLAT_LABEL[k].replace(/ \(.*\)/, '')) + '</td><td>' + fmtFlat(k, m.mean) + '</td><td>' + (m.sd == null ? '-' : fmtFlat(k, m.sd).replace(/^-/, '')) +
+      (m.noisy ? ' <span class="pill warnpill">too noisy</span>' : '') + '</td></tr>'; }).join('') + '</tbody></table>' +
+    '<p class="muted small">"Too noisy" = these swings vary more than a change worth acting on' + (ok.length < 3 ? ' (needs 3+ swings to judge)' : '') + '. Real swing-to-swing differences count here too.</p>';
 }
 
 function swingView() {
@@ -853,29 +900,37 @@ function swingView() {
   let h = '';
   if (sw.status === 'working') return '<section class="card"><h2>Analyzing</h2><p id="sw-progress">' + esc(sw.progress) + '</p><p class="muted">The video stays on this phone and is not saved. Keep the app open.</p></section>';
   if (sw.status === 'result') {
-    const m = sw.result.metrics;
-    h += '<section class="card"><h2>Swing results</h2>' +
+    const x = curSwing(), m = x.result.metrics, n = sw.swings.length;
+    h += '<section class="card"><h2>' + (n > 1 ? n + ' swings found' : 'Swing results') + '</h2>' +
       '<label>Camera angle<select data-act="swangle"><option value="">Unknown</option><option value="face"' + (sw.angle === 'face' ? ' selected' : '') + '>Face-on</option><option value="dtl"' + (sw.angle === 'dtl' ? ' selected' : '') + '>Down-the-line</option></select></label>' +
       (sw.angleChoice === 'auto' ? '<p class="muted small">' + (sw.detected ? 'Detected ' + (sw.detected === 'face' ? 'face-on' : 'down-the-line') + '. Change it if wrong.' : 'Could not tell the camera angle. Pick it above.') + '</p>' : '') +
-      (sw.keyImgs ? '<div class="keys">' + sw.keyImgs.map(k => '<figure><img src="' + k.src + '" alt="' + k.name + ' with detected skeleton"><figcaption>' + k.name + ' ' + k.t.toFixed(2) + ' s</figcaption></figure>').join('') + '</div><p class="muted small">Check the skeleton matches your body, especially the arms at the top. Yellow = low confidence.</p>' : '') +
+      (x.factor > 1 ? '<p class="muted small">Slow motion: treated as ' + x.factor + '× slowed down. Times are converted to real time.</p>' : '') +
+      (n > 1 ? '<div class="swtabs">' + sw.swings.map((y, i) => '<button data-act="swsel" data-i="' + i + '" class="' + (i === sw.sel ? 'on' : '') + (y.result.phases.ok ? '' : ' bad') + '">' + (i + 1) + (y.saved ? ' ✓' : '') + '</button>').join('') + '</div>' +
+        '<p class="muted small">Swing ' + (sw.sel + 1) + (x.videoT != null ? ', starts at ' + x.videoT + ' s in the video' : '') + '. Practice swings count too; skip any you don\'t want.</p>' : '') +
+      (x.keyImgs ? '<div class="keys">' + x.keyImgs.map(k => '<figure><img src="' + k.src + '" alt="' + k.name + ' with detected skeleton"><figcaption>' + k.name + ' ' + k.t.toFixed(2) + ' s</figcaption></figure>').join('') + '</div><p class="muted small">Check the skeleton matches your body, especially the arms at the top. Yellow = low confidence.</p>' : '') +
       metricLines(m, sw.angle, hand) +
-      (sw.result.phases.ok && sw.angle ? compareTable(m, sw.club, sw.angle) : '') +
-      (sw.result2 ? repeatTable() : '') +
-      '<p class="muted small">Analyzed ' + sw.frames.length + ' frames in ' + sw.secs + ' s. Nothing here measures club face, swing path or contact.</p>' +
-      '<label>Notes<textarea id="sw-notes" rows="2" maxlength="400"></textarea></label>' +
-      (sw.result.phases.ok ? '<button class="primary" data-act="swsave" data-base="1">Save as baseline (good swing)</button><button data-act="swsave" data-base="0">Save</button>' : '') +
-      '<button data-act="swdiscard">Discard</button></section>';
+      (x.result.phases.ok && sw.angle ? compareTable(m, sw.club, sw.angle) : '') +
+      (x.result2 ? repeatTable(x) : '') +
+      (n > 1 ? spreadTable() : '') +
+      '<p class="muted small">' + n + ' swing' + (n > 1 ? 's' : '') + ' analyzed in ' + sw.secs + ' s. Nothing here measures club face, swing path or contact.</p>' +
+      '<label>Notes for this swing<textarea id="sw-notes" rows="2" maxlength="400"></textarea></label>' +
+      (x.result.phases.ok && !x.saved ? '<button class="primary" data-act="swsave" data-base="1">Save as baseline (good swing)</button><button data-act="swsave" data-base="0">Save</button>' : '') +
+      (x.saved ? '<p class="ok">Swing ' + (sw.sel + 1) + ' saved.</p>' : '') +
+      (n > 1 ? '<button data-act="swsaveall">Save all ' + sw.swings.filter(y => y.result.phases.ok && !y.saved).length + ' unsaved</button>' : '') +
+      '<button data-act="swdiscard">' + (sw.swings.some(y => y.saved) ? 'Done' : 'Discard') + '</button></section>';
     return h;
   }
   h += '<section class="card"><h2>Analyze a swing</h2>' + (sw.status === 'error' ? '<div class="banner warn">' + esc(sw.error) + '</div>' : '') +
     '<div class="row"><label>Club<select data-act="swclub">' + data.settings.bag.map(c => '<option' + (c === sw.club ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
     '<label>Camera<select data-act="swanglechoice"><option value="auto">Detect</option><option value="face"' + (sw.angleChoice === 'face' ? ' selected' : '') + '>Face-on</option><option value="dtl"' + (sw.angleChoice === 'dtl' ? ' selected' : '') + '>Down-the-line</option></select></label></div>' +
-    '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run twice to check repeatability (slower)</label>' +
+    '<label>Video speed<select data-act="swslow"><option value="auto">Detect slow motion</option><option value="1"' + (sw.slow === '1' ? ' selected' : '') + '>Normal speed</option><option value="2"' + (sw.slow === '2' ? ' selected' : '') + '>Slow-mo 2×</option><option value="4"' + (sw.slow === '4' ? ' selected' : '') + '>Slow-mo 4×</option><option value="8"' + (sw.slow === '8' ? ' selected' : '') + '>Slow-mo 8×</option></select></label>' +
+    '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run swing 1 twice to check repeatability (slower)</label>' +
     '<label class="file">Choose a swing video<input type="file" accept="video/*" data-act="swfile"></label>' +
-    '<details><summary>How to film</summary><ul class="tips"><li>One swing per video, a second or two of standing still before it. Trim in Photos.</li>' +
+    '<details><summary>How to film</summary><ul class="tips"><li>One video can hold many swings (up to 10 minutes). Each needs a second of standing still before it. Shorter videos are much quicker to analyze.</li>' +
+    '<li>Lock the camera: no tracking or panning, or your movement and the camera\'s get mixed up.</li>' +
     '<li>Phone on a stand at hip height, level, 3-4 m away. Whole body in frame, club head too.</li>' +
     '<li>Face-on: in front of you, square to your chest. Down-the-line: behind your hands, looking down the target line.</li>' +
-    '<li>Back camera, normal video at 60 fps (Settings, Camera, Record Video). Not slo-mo: it changes timing.</li>' +
+    '<li>60 fps or more. Slow motion works if the speed is set or detected correctly.</li>' +
     '<li>Good light and clothes that contrast with the background help the skeleton.</li>' +
     '<li>' + (hand === 'L' ? 'Set to left-handed.' : 'Set to right-handed.') + ' Change in Settings.</li></ul></details></section>';
   h += swingHistory();
@@ -908,16 +963,29 @@ function swingHistory() {
   });
   return h + '</section>';
 }
-function saveSwing(baseline) {
-  const ph = sw.result.phases, fr = sw.frames;
+function swingRecord(x, baseline, notes) {
+  const ph = x.result.phases, fr = x.frames;
   const pose = i => RNS.packPose(fr[i] && fr[i].lm, sw.W, sw.H);
-  const m = JSON.parse(JSON.stringify(sw.result.metrics));
-  data.swings.push({ id: uid(), date: todayStr(), club: sw.club, angle: sw.angle || null, hand: data.settings.hand === 'L' ? 'L' : 'R', baseline: !!baseline,
-    notes: (document.getElementById('sw-notes') || {}).value || '', metrics: m,
-    poses: { address: pose(ph.address), top: pose(ph.top), impact: pose(ph.impact) }, aspect: Math.round(sw.W / sw.H * 1000) / 1000, samples: fr.length, fps: sw.fps });
-  if (save()) notice = 'Swing saved' + (baseline ? ' as baseline' : '') + '. The video was not kept.';
-  const keep = { club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice };
-  sw = Object.assign({ status: 'idle' }, keep); render();
+  return { id: uid(), date: todayStr(), club: sw.club, angle: sw.angle || null, hand: data.settings.hand === 'L' ? 'L' : 'R', baseline: !!baseline,
+    notes: notes || '', metrics: JSON.parse(JSON.stringify(x.result.metrics)),
+    poses: { address: pose(ph.address), top: pose(ph.top), impact: pose(ph.impact) }, aspect: Math.round(sw.W / sw.H * 1000) / 1000, samples: fr.length, fps: x.fps, slow: x.factor };
+}
+function saveSwing(baseline) {
+  const x = curSwing();
+  data.swings.push(swingRecord(x, baseline, (document.getElementById('sw-notes') || {}).value));
+  x.saved = true;
+  if (save()) notice = 'Swing ' + (sw.sel + 1) + ' saved' + (baseline ? ' as baseline' : '') + '. The video was not kept.';
+  if (sw.swings.length === 1) { sw = { status: 'idle', club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice, slow: sw.slow }; }
+  else { const next = sw.swings.findIndex(y => y.result.phases.ok && !y.saved); if (next >= 0) sw.sel = next; }
+  render();
+}
+function saveAllSwings() {
+  const todo = sw.swings.filter(y => y.result.phases.ok && !y.saved);
+  if (!todo.length) return;
+  const base = confirm('Save all ' + todo.length + ' as baseline (good swings)?\nOK = baseline, Cancel = save without marking as baseline.');
+  todo.forEach(y => { data.swings.push(swingRecord(y, base, '')); y.saved = true; });
+  if (save()) notice = todo.length + ' swings saved' + (base ? ' as baseline' : '') + '. The video was not kept.';
+  render();
 }
 
 function settingsView() {
@@ -1034,7 +1102,7 @@ document.addEventListener('click', e => {
   const nav = e.target.closest('nav button');
   if (nav) {
     if (view === 'import' && imp && imp.status === 'review' && !confirm('Leave without saving this range session?')) return;
-    if (view === 'swing' && sw && sw.status === 'result' && nav.dataset.view !== 'swing' && !confirm('Leave without saving this swing?')) return;
+    if (view === 'swing' && sw && sw.status === 'result' && nav.dataset.view !== 'swing' && !sw.swings.every(y => y.saved || !y.result.phases.ok) && !confirm('Leave without saving these results?')) return;
     if (sw && sw.status === 'result' && nav.dataset.view !== 'swing') sw = null;
     view = nav.dataset.view; prefill = {}; imp = null; render(); return;
   }
@@ -1053,7 +1121,9 @@ document.addEventListener('click', e => {
   else if (act === 'impcancel') { if (confirm('Discard this range session?')) { imp = null; view = 'practice'; render(); } }
   else if (act === 'delimport') { if (confirm('Delete this range session?')) { data.imports = data.imports.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'swsave') saveSwing(b.dataset.base === '1');
-  else if (act === 'swdiscard') { if (confirm('Discard this swing?')) { sw = { status: 'idle', club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice }; render(); } }
+  else if (act === 'swsaveall') saveAllSwings();
+  else if (act === 'swsel') { sw.sel = +b.dataset.i; const y = window.scrollY; render(); window.scrollTo(0, y); }
+  else if (act === 'swdiscard') { if (sw.swings.some(y => y.saved) || confirm('Discard ' + (sw.swings.length > 1 ? 'these swings' : 'this swing') + '?')) { sw = { status: 'idle', club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice, slow: sw.slow }; render(); } }
   else if (act === 'swtoggle') { const s = data.swings.find(x => x.id === b.dataset.id); if (s) { s.baseline = !s.baseline; save(); render(); } }
   else if (act === 'swshow') { swShow = swShow === b.dataset.id ? null : b.dataset.id; const y = window.scrollY; render(); window.scrollTo(0, y); }
   else if (act === 'swdel') { if (confirm('Delete this swing?')) { data.swings = data.swings.filter(x => x.id !== b.dataset.id); save(); render(); } }
@@ -1089,6 +1159,7 @@ document.addEventListener('change', e => {
   else if (t.dataset && t.dataset.act === 'swclub') sw.club = t.value;
   else if (t.dataset && t.dataset.act === 'swanglechoice') sw.angleChoice = t.value;
   else if (t.dataset && t.dataset.act === 'swtwice') sw.twice = t.checked;
+  else if (t.dataset && t.dataset.act === 'swslow') sw.slow = t.value;
   else if (t.dataset && t.dataset.act === 'swfile' && t.files && t.files[0]) { const f = t.files[0]; t.value = ''; startSwing(f); }
   else if (t.dataset && t.dataset.act === 'swangle') { sw.angle = t.value || null; swAnalyze(); const y = window.scrollY; render(); window.scrollTo(0, y); }
   else if (t.dataset && t.dataset.act === 'rangeclub') { rangeClub = t.value; const c = document.getElementById('range-chart'); if (c) c.innerHTML = rangeChart(); }

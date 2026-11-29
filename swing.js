@@ -40,7 +40,7 @@ function series(frames, fn, win) {
     const a = idx.filter(j => j < i).pop(), b = idx.find(j => j > i);
     filled[i] = a == null ? raw[b] : b == null ? raw[a] : raw[a] + (raw[b] - raw[a]) * (i - a) / (b - a);
   }
-  const w = win || 1, out = [];
+  const w = win == null ? 1 : win, out = []; // win 0 = no smoothing
   for (let i = 0; i < filled.length; i++) {
     let s = 0, n = 0;
     for (let j = Math.max(0, i - w); j <= Math.min(filled.length - 1, i + w); j++) { s += filled[j]; n++; }
@@ -88,6 +88,21 @@ function detectPhases(frames) {
   let take = -1;
   for (let i = start; i >= 0; i--) if (sp[i] < still) { take = i; break; }
   if (take < 0) { out.reasons.push('The video starts mid-swing. Start recording before the takeaway.'); return out; }
+  // Where exactly the takeaway starts is ambiguous from the hands alone (the club head moves first,
+  // and from down-the-line it moves toward the camera): on a real swing, reasonable rules gave tempo
+  // ratios from 1.9 to 3.0. So tempo starts when the hands have clearly left their resting spot
+  // (10% of torso length). That skips the first inch of takeaway but is repeatable swing to swing.
+  const sx = series(frames, f => hands(f)[0], 2), syy = series(frames, f => hands(f)[1], 2);
+  const rest = []; for (let i = 0; i < take; i++) if (t[take] - t[i] <= 0.5 && t[take] - t[i] >= 0.1) rest.push(i);
+  let moveT = t[take], addrI = take;
+  if (rest.length >= 3) {
+    const P = [median(rest.map(i => sx[i])), median(rest.map(i => syy[i]))], lim = 0.1 * torso;
+    const d = i => Math.hypot(sx[i] - P[0], syy[i] - P[1]);
+    let s = top; while (s > 0 && d(s) > lim) s--;
+    if (s < top) moveT = t[s] + Math.max(0, Math.min(1, (lim - d(s)) / ((d(s + 1) - d(s)) || 1e-6))) * (t[s + 1] - t[s]);
+    addrI = rest[rest.length - 1]; // a frame while still at rest, for the address pose
+  }
+  take = addrI;
   // impact: the lowest hand point within 0.7 s after the top, refined between frames with a parabola.
   // (Not "back to address height": at impact most golfers' hands are a little higher than at address.)
   const addrY = around(hy, take, 2);
@@ -99,11 +114,13 @@ function detectPhases(frames) {
     if (den < 0) out.impactT = t[impact] + Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / den)) * (t[impact + 1] - t[impact]);
   }
   const rise = (addrY - hy[top]) / torso;
-  const back = t[top] - t[take], down = out.impactT - t[top];
+  const back = t[top] - moveT, down = out.impactT - t[top];
   if (rise < 0.5) out.reasons.push('Hands barely rose. Is this a full swing, with the whole body in frame?');
-  if (back < 0.35 || back > 2.5) out.reasons.push('Backswing time (' + r(back, 2) + ' s) is outside the normal range.');
-  if (down < 0.1 || down > 0.7) out.reasons.push('Downswing time (' + r(down, 2) + ' s) is outside the normal range.');
-  Object.assign(out, { address: take, top, impact, torso, t: { address: t[take], top: t[top], impact: out.impactT }, rise });
+  if (back < 0.2 || back > 2.5) out.reasons.push('Backswing time (' + r(back, 2) + ' s) is outside the normal range.');
+  if (down < 0.1) out.reasons.push('Downswing time (' + r(down, 2) + ' s) is too short to be real.');
+  // Full-speed downswings take about 0.2-0.4 s. Slower = a rehearsal or practice swing.
+  else if (down > 0.45) out.reasons.push('Downswing took ' + r(down, 2) + ' s: looks like a slow practice swing, not a full one.');
+  Object.assign(out, { address: take, top, impact, torso, t: { address: t[take], move: moveT, top: t[top], impact: out.impactT }, rise });
   out.ok = !out.reasons.length;
   return out;
 }
@@ -138,6 +155,72 @@ function estimateFps(frames) {
   return step > 0 ? Math.round(1 / (step * median(runs))) : null;
 }
 
+/* ---------- several swings in one video ---------- */
+// From a quick pass over the whole video (a few frames per second), find each full swing:
+// hands above the shoulders (top of backswing), then below (downswing), then above again (finish)
+// within a short gap. Waggles, teeing up and walking around never put the hands over the shoulders.
+// The top-to-finish gap is ~0.4-0.8 s in real time, so a much longer gap means slow motion; the
+// factor (2x, 4x, 8x) is estimated from it. Returns windows in video time to analyse in detail.
+const NORMAL_GAP = 0.55;     // s, top -> finish at normal speed (hands below shoulders in between)
+function findSwings(frames, opts) {
+  const n = frames.length, out = [];
+  if (n < 5) return out;
+  const hy = series(frames, f => hands(f)[1], 0), sy = series(frames, f => shoulders(f)[1], 0);
+  if (hy[0] == null || sy[0] == null) return out;
+  const up = hy.map((y, i) => frames[i].lm ? y < sy[i] : null);
+  // runs of up / down; unknown frames (no body) break runs
+  const runs = [];
+  for (let i = 0; i < n; i++) {
+    const v = up[i], last = runs[runs.length - 1];
+    if (last && last.v === v) last.e = i; else runs.push({ v, s: i, e: i });
+  }
+  const cand = [];
+  for (let k = 1; k + 1 < runs.length; k++) {
+    const a = runs[k - 1], g = runs[k], b = runs[k + 1];
+    if (a.v !== true || g.v !== false || b.v !== true) continue;
+    cand.push({ top: frames[a.e].t, finish: frames[b.s].t, gap: frames[b.s].t - frames[a.e].t });
+  }
+  if (!cand.length) return out;
+  // Slow motion applies to the whole file, so pick one factor from the quickest top-to-finish gap
+  // (a real swing). Otherwise "finish, lower the club for 10 s, next top" reads as an 8x swing.
+  const quick = Math.min.apply(null, cand.map(c => c.gap));
+  const factor = opts && opts.factor ? opts.factor : [1, 2, 4, 8].reduce((best, f) => Math.abs(Math.log(quick / (NORMAL_GAP * f))) < Math.abs(Math.log(quick / (NORMAL_GAP * best))) ? f : best, 1);
+  cand.forEach(c => {
+    if (c.gap / factor > 1.2) return; // not a swing at this speed
+    out.push({ top: c.top, finish: c.finish, gap: Math.round(c.gap * 100) / 100, factor,
+      start: Math.max(0, c.top - 2.2 * factor), end: Math.min(frames[n - 1].t, c.finish + 0.5 * factor) });
+  });
+  return out;
+}
+// After analysis: the same swing can be found twice (hands dip briefly at the top), and the quick pass
+// sometimes flags a bit of fidgeting. Keep one result per swing; drop "hands barely rose" non-swings.
+// items: [{ result: analyze(...) }] in video order, times in real seconds.
+function uniqueSwings(items) {
+  const kept = [];
+  items.forEach(x => {
+    const ph = x.result.phases;
+    if (!ph.ok && ph.rise != null && ph.rise < 0.5) return;
+    if (!ph.ok && !ph.t) return; // nothing usable found in this window
+    const dup = kept.find(k => k.result.phases.t && ph.t && Math.abs(k.result.phases.t.top - ph.t.top) < 0.3);
+    if (!dup) kept.push(x);
+    else if (!dup.result.phases.ok && ph.ok) kept[kept.indexOf(dup)] = x;
+  });
+  return kept;
+}
+// The quick pass can be off by 2x on the slow-motion factor (4x vs 8x). Full-speed downswings take
+// about 0.2-0.3 s, so for slow-motion videos, if downswings come out about twice that, double it.
+// Only for videos already known to be slow motion, so a genuinely slow practice swing at normal speed is
+// never turned into a fake fast one. items: [{ frames (real time, with tv), factor }], analyzeFn(frames).
+function refineFactor(items, analyzeFn) {
+  if (!items.length || items[0].factor <= 1) return items[0] ? items[0].factor : 1;
+  const downs = items.map(x => analyzeFn(x.frames).phases).filter(p => p.t).map(p => p.t.impact - p.t.top).filter(d => d > 0.1);
+  if (!downs.length) return items[0].factor;
+  const d = median(downs), f = items[0].factor;
+  return d > 0.35 && d / 2 >= 0.15 && f < 8 ? f * 2 : f;
+}
+// Express frames sampled in video time as real time (slow motion), for the phase and tempo maths.
+function toRealTime(frames, factor) { return factor > 1 ? frames.map(f => Object.assign({}, f, { t: f.t / factor, tv: f.t })) : frames; }
+
 function angleAt(a, b, c) { // angle ABC in degrees, works for 2D or 3D points
   const u = a.map((v, i) => v - b[i]), w = c.map((v, i) => v - b[i]);
   const dot = u.reduce((s, v, i) => s + v * w[i], 0), nu = Math.hypot.apply(null, u), nw = Math.hypot.apply(null, w);
@@ -163,7 +246,7 @@ function analyze(frames, opts) {
   const need = (k, ids, frs) => { const v = mean(frs.map(i => visAround(frames, i, ids, 2))); if (v < VIS_MIN) { cant(k, 'Body not seen clearly enough (' + Math.round(v * 100) + '% confidence).'); return false; } return true; };
 
   if (!res.metrics.tempo && need('tempo', [L.lWr, L.rWr], [A, T, I])) {
-    const back = ph.t.top - ph.t.address, down = ph.t.impact - ph.t.top;
+    const back = ph.t.top - ph.t.move, down = ph.t.impact - ph.t.top;
     // each phase boundary is only known to about one frame; carry that into the ratio
     const e = 1 / (opts.fps || 60), ratio = back / down;
     res.metrics.tempo = { ok: true, backswing: r(back, 3), downswing: r(down, 3), ratio: r(ratio, 2), ratioPm: r(ratio * Math.hypot(e / back, e / down), 1), fps: opts.fps || null };
@@ -251,7 +334,7 @@ function sanitizeSwings(list) {
   }));
 }
 
-const api = { L, ACT, METRICS, FLAT_LABEL, TORSO_IN, series, detectPhases, detectAngle, dedupe, estimateFps, angleAt, analyze, flat, diffRuns, baselineStats, compare, packPose, sanitizeSwings, mean, sd };
+const api = { L, ACT, METRICS, FLAT_LABEL, TORSO_IN, series, detectPhases, detectAngle, dedupe, estimateFps, findSwings, toRealTime, uniqueSwings, refineFactor, angleAt, analyze, flat, diffRuns, baselineStats, compare, packPose, sanitizeSwings, mean, sd };
 root.RNSwing = api;
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

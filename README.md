@@ -26,7 +26,9 @@ Swing tab -> pick a video. MediaPipe Pose (`vendor/mediapipe/`, ~24 MB, download
 - Distances are in % of shoulder-to-hip length; inches shown assume a 19-inch torso, for comparing your own swings only.
 - Baselines: mark good swings per club and camera angle. New swings show Usual / Different / Too noisy against them. "Too noisy" = your baseline swings vary more than a change worth acting on.
 - Repeatability: "Run twice" analyzes the same video again and shows the differences (CPU, image mode, fixed 1/60 s steps, so they should be zero).
-- Real-swing check (one 30 fps down-the-line 5-wood clip): same video twice gave identical numbers; skeleton tracked well. 30 fps limits tempo to about ±0.5 on the ratio. Similar-swing spread still untested.
+- Multi-swing videos (up to 10 min): a quick pass finds every full swing (hands over the shoulders at the top and finish), then each is measured in detail. Practice swings (downswing slower than 0.45 s) are flagged, duplicates merged. Slow motion is detected (2x/4x/8x) and converted to real time, or set by hand.
+- Tempo starts when the hands have clearly left their resting spot (10% of torso length), not the first inch of takeaway, because that moment can't be pinned down from body points (rules gave 1.9-3.0 on the same swing). Ratios therefore read ~1.7-2.2, lower than the usual "3:1". Compare against your own swings.
+- Real-session check (Nov 28, 6 videos, 4K 60 fps down-the-line from slightly to the side, 20 full swings): same swing analysed twice gave identical numbers. Swing-to-swing spread (which includes real variation): downswing ±0.01-0.02 s, backswing ±0.02-0.04 s, tempo ratio ±0.02-0.32, head side ±0.1-0.7 in, head height ±0.3-0.8 in, spine change ±1-2 deg. Accuracy against a reference (e.g. a launch monitor or coach's frame-by-frame) is untested.
 
 ## Updates
 `sw.js` caches the app for offline use at the range. When any app file changes, bump `CACHE` in `sw.js` (e.g. `range-notes-v8`). Change a `VENDOR` cache name only when that `vendor/` library changes. The app loads from the network first (3 s timeout), so a reopen picks up new versions.

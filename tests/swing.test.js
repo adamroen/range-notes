@@ -47,9 +47,9 @@ let f = makeSwing({});
 assert.strictEqual(S.detectAngle(f[0]), 'face');
 let a = S.analyze(f, { angle: 'face', hand: 'R' });
 assert.ok(a.phases.ok, JSON.stringify(a.phases.reasons));
-near(a.metrics.tempo.backswing, 0.9, 0.06, 'backswing');
+near(a.metrics.tempo.backswing, 0.77, 0.04, 'backswing from hands clearly moving (10% torso): 0.77 s for this eased takeaway');
 near(a.metrics.tempo.downswing, 0.3, 0.03, 'downswing');
-near(a.metrics.tempo.ratio, 3.0, 0.4, 'ratio');
+near(a.metrics.tempo.ratio, 2.57, 0.3, 'ratio');
 near(a.metrics.head.sideTop, -6.7, 1.5, 'head away at top');
 near(a.metrics.head.sideImpact, 0, 1.5, 'head back at impact');
 near(a.metrics.head.downImpact, 5, 1.5, 'head dip');
@@ -115,7 +115,7 @@ assert.strictEqual(S.estimateFps(makeSwing({})), 60);
 const d30 = S.dedupe(f30);
 assert.ok(d30.length <= Math.ceil(f30.length / 2)); // repeats gone (perfectly still stretches collapse too)
 const t30 = S.analyze(d30, { angle: 'face', fps: 30 }).metrics.tempo, t60 = S.analyze(makeSwing({}), { angle: 'face', fps: 60 }).metrics.tempo;
-near(t30.ratio, 3.0, 0.5, '30 fps ratio');
+near(t30.ratio, 2.57, 0.5, '30 fps ratio');
 assert.ok(t30.ratioPm > t60.ratioPm, 'coarser video, bigger error');
 
 // camera angle in between (shoulders partly open): hands well in front of the hips -> down-the-line
@@ -126,5 +126,48 @@ midFrame.lm[15][0] += 160; midFrame.lm[16][0] += 160; // hands out in front
 assert.strictEqual(S.detectAngle(midFrame), 'dtl');
 midFrame.lm[15][0] -= 160; midFrame.lm[16][0] -= 160;
 assert.strictEqual(S.detectAngle(midFrame), null, 'unclear -> ask');
+
+// several swings in one video, found from a quick 10-per-second pass
+function session(n, factor) {
+  const all = []; let off = 0;
+  for (let k = 0; k < n; k++) {
+    // a swing, then 8 s of standing with the club down (no hands over shoulders)
+    makeSwing({}).forEach(fr => { if (fr.t <= 3.2) all.push(Object.assign({}, fr, { t: (fr.t + off) * factor })); });
+    const rest = makeSwing({})[0];
+    for (let t = 3.2 + 1 / 60; t < 11.2; t += 1 / 60) all.push(Object.assign({}, rest, { t: (t + off) * factor }));
+    off += 11.2;
+  }
+  return all;
+}
+const coarse = (fr, step) => fr.filter((f, i) => i === 0 || Math.floor(f.t / step) !== Math.floor(fr[i - 1].t / step));
+let found = S.findSwings(coarse(session(3, 1), 0.1));
+assert.strictEqual(found.length, 3, JSON.stringify(found));
+assert.ok(found.every(w => w.factor === 1));
+near(found[1].top, 11.2 + 1.9, 0.6, 'second swing top');
+// 8x slow motion, coarse 0.2 s: still 3 swings, factor 8
+found = S.findSwings(coarse(session(3, 8), 0.2));
+assert.strictEqual(found.length, 3, JSON.stringify(found));
+assert.ok(found.every(w => w.factor === 8), JSON.stringify(found.map(w => w.factor)));
+// slow-mo frames converted back to real time give normal tempo
+const slow = session(1, 8).filter(f => f.t <= 3.2 * 8);
+const real = S.toRealTime(slow, 8);
+near(S.analyze(real, { angle: 'face' }).metrics.tempo.ratio, 2.57, 0.3, 'slow-mo tempo in real time');
+assert.strictEqual(real[10].tv, slow[10].t, 'video time kept for drawing key frames');
+// forcing a factor overrides detection
+assert.ok(S.findSwings(coarse(session(2, 1), 0.1), { factor: 4 }).every(w => w.factor === 4));
+// no swings: standing still only
+assert.strictEqual(S.findSwings(coarse(session(1, 1).filter(f => f.t > 4), 0.1)).length, 0);
+
+// slow-mo factor off by 2 (read as 4x, really 8x): downswings come out ~2x too long, so it's doubled
+const slow8 = session(1, 8).filter(f => f.t <= 3.2 * 8);
+const asFour = [{ factor: 4, frames: S.toRealTime(slow8, 4) }];
+assert.strictEqual(S.refineFactor(asFour, fr => S.analyze(fr, {})), 8);
+assert.strictEqual(S.refineFactor([{ factor: 8, frames: S.toRealTime(slow8, 8) }], fr => S.analyze(fr, {})), 8, 'correct factor kept');
+assert.strictEqual(S.refineFactor([{ factor: 1, frames: makeSwing({}) }], fr => S.analyze(fr, {})), 1, 'normal-speed videos never changed');
+// duplicates and non-swings are dropped after analysis
+const sA = { result: S.analyze(makeSwing({}), { angle: 'face' }) };
+const sB = { result: S.analyze(makeSwing({}), { angle: 'face' }) };
+const sNone = { result: S.analyze(makeSwing({}).filter(f => f.t < 0.9), { angle: 'face' }) };
+assert.strictEqual(S.uniqueSwings([sA, sB, sNone]).length, 1);
 
 console.log('swing tests passed');
