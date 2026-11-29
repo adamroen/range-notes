@@ -9,7 +9,8 @@ const WEDGES = { pitching: 'PW', gap: 'GW', approach: 'AW', sand: 'SW', lob: 'LW
 const WEDGE_RANK = { PW: 0, GW: 1, AW: 1, SW: 2, LW: 3 };
 
 // OCR digit look-alikes, only applied where a digit is expected.
-const fixDigits = s => String(s).replace(/[Oo]/g, '0').replace(/[Il|!]/g, '1').replace(/[Ss]/g, '5').replace(/B/g, '8').replace(/Z/g, '2');
+const fixDigits = s => String(s).replace(/[Oo]/g, '0').replace(/[Il|!]/g, '1').replace(/[Ss]/g, '5').replace(/B/g, '8').replace(/Z/g, '2').replace(/T/g, '7').replace(/[gq]/g, '9');
+const D = '[0-9OoIlSBZTgq|!]'; // a digit, or a character OCR often reads in place of one
 
 // "5-wood", "5 Wood", "S-wood", "6-lron", "Pitching wedge", "PW" -> canonical "5 Wood", "6 Iron", "PW". Null if not a club.
 function normalizeClub(name) {
@@ -19,12 +20,16 @@ function normalizeClub(name) {
   if (/\bputter\b/.test(s)) return 'Putter';
   const w = s.match(/\b(pitching|gap|approach|sand|lob)\s*wedge\b/) || s.match(/^(pw|gw|aw|sw|lw)$/);
   if (w) return WEDGES[w[1]] || w[1].toUpperCase();
-  const m = s.match(/\b([0-9oOsSlI|zZbB]{1,2})\s*(wood|w00d|hybrid|hyb|h|iron|[il1|]r[o0]n|i)\b/);
-  if (!m) return null;
-  const n = parseInt(fixDigits(m[1]), 10);
-  if (!(n >= 1 && n <= 11)) return null;
-  const kind = /^w/.test(m[2]) ? 'Wood' : /^h/.test(m[2]) ? 'Hybrid' : 'Iron';
-  return n + ' ' + kind;
+  // "<number> <kind>", tolerating OCR slips in both: "S wood", "3 nybrid", "3 hybnd", "6 lron", "7 1ron".
+  for (const m of s.matchAll(/(?:^|\s)([0-9oslzbtgq|]{1,2})\s*([a-z|!1][a-z0-9|!]*)/g)) {
+    const n = parseInt(fixDigits(m[1].replace(/[szbt]/g, c => c.toUpperCase())), 10), k = m[2];
+    if (!(n >= 1 && n <= 11)) continue;
+    const kind = /^w[o0]/.test(k) || k === 'w' || k === 'wd' ? 'Wood'
+      : /^h/.test(k) || /yb|ybr|brid|vbr/.test(k) ? 'Hybrid'
+      : /^[il1|!]r[o0]|^ir|^i$|r[o0]n$/.test(k) ? 'Iron' : null;
+    if (kind) return n + ' ' + kind;
+  }
+  return null;
 }
 
 // Bigger = longer club. Null if unknown.
@@ -55,6 +60,8 @@ function parseDate(text) {
   return y + '-' + String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0');
 }
 
+const ROW = new RegExp('^(.*?[a-z].*?)\\s+(' + D + '{1,3})\\s+(' + D + '{2,3})(?:\\s*[a-z]{1,3}){0,2}[^a-z0-9]*$', 'i');
+
 // One OCR'd screenshot -> what it says. `lines` are text lines top to bottom.
 // mode is decided by the caller from pixel colours (which toggle is highlighted); text alone can't tell.
 function parseScreen(lines) {
@@ -65,14 +72,16 @@ function parseScreen(lines) {
     if (!out.date) { const d = parseDate(line); if (d) { out.date = d; continue; } }
     const st = line.match(/SHOTS\s*\(\s*([0-9OoIlSB]{1,4})\s*\)/i);
     if (st) { out.shotsTotal = parseInt(fixDigits(st[1]), 10); const ct = line.match(/\(\s*([0-9OoIlSB]{1,2})\s*\)\s*SHOTS/i); if (ct) out.clubsTotal = parseInt(fixDigits(ct[1]), 10); continue; }
-    // "<club name> <shots> <avg> yd". The unit anchors the row so chart labels never match.
-    const r = line.match(/^(.*?[a-z].*?)\s+([0-9OoIlSB|]{1,3})\s+([0-9OoIlSB|]{2,3})\s*y\s*[dcl]\b/i);
+    // "<club name> <shots> <avg> [yd]". The club name must be recognised, so chart labels never match.
+    // The unit is optional: OCR sometimes misreads or drops it ("219 ya", "219").
+    const r = line.match(ROW);
     if (r) {
       const club = normalizeClub(r[1]);
       const shots = parseInt(fixDigits(r[2]), 10), avg = parseInt(fixDigits(r[3]), 10);
       if (club && shots > 0) { out.rows.push({ name: r[1].replace(/^[^A-Za-z0-9]+/, '').trim(), club, shots, avg }); continue; }
     }
-    if (/\byd\b/i.test(line)) out.skipped.push(line);
+    // Anything that looks like a club row but didn't parse: shown on the review screen.
+    if (/\byd\b/i.test(line) || normalizeClub(line)) out.skipped.push(line);
   }
   return out;
 }
@@ -109,7 +118,11 @@ function checkSession(s) {
   if (s.shotsTotal && sum !== s.shotsTotal) out.push({ level: 'warn', msg: 'Shot counts add up to ' + sum + ', but the screenshot says ' + s.shotsTotal + '. A row may be missing or misread.' });
   if (!s.shotsTotal && s.clubs.length) out.push({ level: 'info', msg: 'No total shot count to check against. If importing, include the screenshot with the SHOTS header.' });
   const seen = {};
+  // If any row has a carry (or total), every row should: a gap means OCR missed that cell.
+  const anyCarry = s.clubs.some(c => c.carry != null), anyTotal = s.clubs.some(c => c.total != null);
   s.clubs.forEach(c => {
+    if (c.club && anyCarry && c.carry == null) out.push({ level: 'warn', msg: c.club + ': no carry was read. Type it in from the screenshot.' });
+    if (c.club && anyTotal && c.total == null) out.push({ level: 'warn', msg: c.club + ': no total distance was read. Type it in from the screenshot.' });
     if (!c.club) out.push({ level: 'warn', msg: 'A row has no club.' });
     else if (seen[c.club]) out.push({ level: 'warn', msg: c.club + ' appears twice.' });
     seen[c.club] = 1;

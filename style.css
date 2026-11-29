@@ -65,3 +65,8 @@ table.edit tr.conflict td { background: var(--warn); }
 button.small { padding: 6px 10px; margin: 0; }
 .shotrow { align-items: center; justify-content: space-between; font-size: 14px; }
 .shotrow select { width: auto; }
+body.typing nav { display: none; }
+table.edit input.missing { border-color: var(--danger); background: var(--warn); }
+details.unread { margin: 8px 0; font-size: 14px; }
+details.unread ul { padding-left: 18px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+#imp-top .banner { margin: 8px 0; }

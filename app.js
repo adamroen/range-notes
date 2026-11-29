@@ -564,7 +564,7 @@ function importView() {
   if (!imp) { view = 'practice'; return practiceView(); }
   if (imp.status === 'reading') return '<section class="card"><h2>Reading screenshots</h2><p id="imp-progress">' + esc(imp.progress || 'Starting...') + '</p><p class="muted">This stays on your phone.</p></section>';
   const v = x => x == null ? '' : esc(x);
-  let h = '<section class="card"><h2>Check before saving</h2>';
+  let h = '<section class="card"><h2>Check before saving</h2><div id="imp-top">' + importChecks('top') + '</div>';
   if (imp.error) h += '<div class="banner warn">' + esc(imp.error) + '</div>';
   if (imp.screens.length) {
     h += '<p class="muted">Each screenshot shows either Flat Carry or Total Distance. Fix any that are wrong.</p>';
@@ -587,7 +587,7 @@ function importView() {
   });
   h += '</tbody></table></div><button type="button" data-act="improw-add">Add row</button>' +
     '<label>Notes<textarea name="notes" rows="2" maxlength="400">' + v(imp.notes) + '</textarea></label>' +
-    '<div id="imp-checks">' + importChecks() + '</div>' +
+    '<div id="imp-checks">' + importChecks('bottom') + '</div>' + unreadLines() +
     '<button type="submit" class="primary">Save session</button> <button type="button" data-act="impcancel">Cancel</button></form></section>';
   return h;
 }
@@ -600,15 +600,39 @@ function readImportForm(f) {
 function candidate() {
   return { date: imp.date, shotsTotal: imp.shotsTotal, clubs: imp.rows.filter(r => r.club || r.shots || r.carry || r.total).map(r => ({ club: r.club, shots: r.shots || 0, carry: r.carry, total: r.total })) };
 }
-function importChecks() {
+// part 'top': duplicate and date warnings, shown above everything. part 'bottom': the rest, next to Save.
+function importChecks(part) {
   const s = candidate();
+  if (part === 'top') {
+    const top = [];
+    const dup = RNI.findDuplicate(data.imports, s);
+    if (dup) top.push(dup.level === 'exact' ? 'This looks like a session you already imported (' + dup.imp.date + '). Saving would count it twice.' : 'You already have a range session on ' + dup.imp.date + '. Save only if this is a different session.');
+    if (!isDay(s.date)) top.push('Pick a date.');
+    else if (s.date > todayStr()) top.push('The date is in the future.');
+    return top.map(m => '<div class="banner warn">' + esc(m) + '</div>').join('');
+  }
   const list = (imp.mergeIssues || []).map(m => ({ level: 'warn', msg: m })).concat(RNI.checkSession(s));
-  const dup = RNI.findDuplicate(data.imports, s);
-  if (dup) list.unshift({ level: 'warn', msg: dup.level === 'exact' ? 'This looks like a session you already imported (' + dup.imp.date + '). Saving would count it twice.' : 'You already have a range session on ' + dup.imp.date + '. Save only if this is a different session.' });
-  if (!isDay(s.date)) list.unshift({ level: 'warn', msg: 'Pick a date.' });
-  else if (s.date > todayStr()) list.unshift({ level: 'warn', msg: 'The date is in the future.' });
   if (!list.length) return '<p class="ok">Everything adds up.</p>';
   return '<ul class="flags">' + list.map(x => '<li class="' + x.level + '">' + esc(x.msg) + '</li>').join('') + '</ul>';
+}
+function unreadLines() {
+  const lines = [].concat.apply([], imp.screens.map((sc, i) => (sc.parsed.skipped || []).map(l => (i + 1) + ': ' + l)));
+  if (!lines.length) return '';
+  return '<details class="unread"><summary>Text the reader could not place (' + lines.length + ')</summary><p class="muted">If a number is missing above, it may be here, misread.</p><ul>' +
+    lines.map(l => '<li>' + esc(l) + '</li>').join('') + '</ul></details>';
+}
+// Highlight empty carry/total cells when other rows have that column.
+function markMissing(f) {
+  ['carry', 'total'].forEach(col => {
+    const cells = imp.rows.map((r, i) => f.elements[col + i]).filter(Boolean);
+    const any = cells.some(c => c.value !== '');
+    cells.forEach((c, i) => c.classList.toggle('missing', any && c.value === '' && !!(f.elements['club' + i] && f.elements['club' + i].value)));
+  });
+}
+function refreshChecks(f) {
+  const t = document.getElementById('imp-top'), b = document.getElementById('imp-checks');
+  if (t) t.innerHTML = importChecks('top'); if (b) b.innerHTML = importChecks('bottom');
+  markMissing(f);
 }
 function submitImport(f) {
   readImportForm(f);
@@ -648,6 +672,8 @@ function render() {
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === (view === 'import' ? 'practice' : view)));
   notice = '';
   window.scrollTo(0, 0);
+  const fi = document.querySelector('form[data-form=import]'); if (fi && imp) markMissing(fi);
+  if (!isField(document.activeElement)) document.body.classList.remove('typing');
 }
 
 /* ---------- actions ---------- */
@@ -788,7 +814,7 @@ document.addEventListener('change', e => {
     imp.screens[+t.dataset.i].mode = t.value; imp.screens[+t.dataset.i].modeAuto = true;
     const keep = { date: imp.date, minutes: imp.minutes, notes: imp.notes }; remerge(); Object.assign(imp, keep); render();
   }
-  else if (t.form && t.form.dataset.form === 'import') { readImportForm(t.form); const c = document.getElementById('imp-checks'); if (c) c.innerHTML = importChecks(); }
+  else if (t.form && t.form.dataset.form === 'import') { readImportForm(t.form); refreshChecks(t.form); }
   else if (t.dataset && t.dataset.act === 'import' && t.files && t.files[0]) {
     const file = t.files[0], rd = new FileReader();
     t.value = ''; // so picking the same file again still fires "change"
@@ -806,8 +832,12 @@ document.addEventListener('change', e => {
 // Live re-check while typing in the review table, without re-rendering (keeps focus).
 document.addEventListener('input', e => {
   const f = e.target.form;
-  if (f && f.dataset.form === 'import' && imp) { readImportForm(f); const c = document.getElementById('imp-checks'); if (c) c.innerHTML = importChecks(); }
+  if (f && f.dataset.form === 'import' && imp) { readImportForm(f); refreshChecks(f); }
 });
+// The fixed tab bar rides up above the iPhone keyboard and covers fields. Hide it while typing.
+const isField = el => el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) && el.type !== 'file';
+document.addEventListener('focusin', e => { if (isField(e.target)) document.body.classList.add('typing'); });
+document.addEventListener('focusout', () => setTimeout(() => { if (!isField(document.activeElement)) document.body.classList.remove('typing'); }, 50));
 
 /* ---------- boot ---------- */
 function boot() { load(); render(); }

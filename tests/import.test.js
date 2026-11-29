@@ -79,4 +79,14 @@ const data = RN.sanitize({ shots: [{ club: '7 Iron', dist: 150 }], imports: imps
 assert.strictEqual(data.imports.length, 2);
 assert.strictEqual(RN.clubStats(data.shots, '7 Iron').n, 1);
 
+// OCR slips seen or likely on real screenshots
+const slips = I.parseScreen(['3-nybrid 7 2l9 ya', '3-hybrid T 2I9', '6-lron 9 146yd >', 'S-wood 7 189 yd »', '3-hybrid 7']);
+assert.deepStrictEqual(slips.rows.map(r => [r.club, r.shots, r.avg]), [['3 Hybrid', 7, 219], ['3 Hybrid', 7, 219], ['6 Iron', 9, 146], ['5 Wood', 7, 189]]);
+assert.deepStrictEqual(slips.skipped, ['3-hybrid 7']);
+assert.ok(I.parseScreen(['L150 L100 L50 0 R50 R100 R150', '11:35 wil 59', 'Total distance']).rows.length === 0);
+
+// a cell OCR missed is called out
+const miss = I.checkSession({ date: '2026-10-03', shotsTotal: 13, clubs: [{ club: 'Driver', shots: 6, carry: 200, total: 220 }, { club: '3 Hybrid', shots: 7, carry: 180, total: null }] }).map(c => c.msg).join('\n');
+assert.ok(/3 Hybrid: no total distance was read/.test(miss));
+
 console.log('import tests passed');
