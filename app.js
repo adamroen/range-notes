@@ -2,6 +2,7 @@
 'use strict';
 // index.html loads import.js first. `let` so boot can fetch it if a stale cached index.html didn't.
 let RNI = root.RNImport || (typeof require === 'function' ? require('./import.js') : null);
+let RNS = root.RNSwing || (typeof require === 'function' ? require('./swing.js') : null);
 
 /* ---------- constants ---------- */
 const KEY = 'rangenotes.v1';
@@ -37,10 +38,11 @@ function defaults() {
     settings: {
       bag: ['Driver', '3 Wood', '5 Wood', '4 Hybrid', '5 Iron', '6 Iron', '7 Iron', '8 Iron', '9 Iron', 'PW', 'GW', 'SW', 'LW'],
       // Starter goals for a 20-30 handicap. Edit them in Settings.
-      goals: { putts: 38, threePutts: 3, penalties: 3, firPct: 40, girPct: 15, scramblePct: 20 }
+      goals: { putts: 38, threePutts: 3, penalties: 3, firPct: 40, girPct: 15, scramblePct: 20 },
+      hand: 'R' // R or L: which side is the lead arm, and which way is the target
     },
     // imports: per-club session averages from range screenshots. Never mixed into `shots`.
-    rounds: [], sessions: [], shots: [], imports: [], lastBackup: null
+    rounds: [], sessions: [], shots: [], imports: [], swings: [], lastBackup: null
   };
 }
 
@@ -194,6 +196,7 @@ function sanitize(raw) {
   const arr = x => Array.isArray(x) ? x : [];
   if (raw.settings && typeof raw.settings === 'object') {
     if (Array.isArray(raw.settings.bag) && raw.settings.bag.length) d.settings.bag = raw.settings.bag.map(String).slice(0, 30);
+    if (raw.settings.hand === 'L') d.settings.hand = 'L';
     if (raw.settings.goals && typeof raw.settings.goals === 'object') {
       for (const k of Object.keys(d.settings.goals)) { const v = num(raw.settings.goals[k], NaN); if (Number.isFinite(v)) d.settings.goals[k] = v; }
     }
@@ -210,6 +213,7 @@ function sanitize(raw) {
   });
   d.shots = arr(raw.shots).filter(s => s && s.club && num(s.dist) > 0).map(s => ({ id: String(s.id || uid()), date: String(s.date || ''), club: String(s.club), dist: num(s.dist) }));
   d.imports = RNI.sanitizeImports(raw.imports);
+  d.swings = RNS.sanitizeSwings(raw.swings);
   d.lastBackup = raw.lastBackup ? String(raw.lastBackup) : null;
   // Keep top-level sections this version doesn't know about (e.g. data saved by a newer version),
   // so an older cached copy of the app never silently drops them on its next save.
@@ -651,6 +655,265 @@ function submitImport(f) {
   imp = null; view = 'clubs'; render();
 }
 
+/* ---------- swing video: pose landmarks -> body-movement numbers ---------- */
+// The video is opened from the phone, read frame by frame here, and dropped. Only numbers and a few
+// stick-figure poses are saved. Nothing about club face, path or contact: landmarks can't see those.
+let sw = null; // { status, progress, club, angleChoice, twice, frames, W, H, result, result2, keyImgs, angle, error, notes }
+let swShow = null; // id of a saved swing whose stick figures are open
+
+let poseLm = null;
+async function getPose(onStatus) {
+  if (poseLm) return poseLm;
+  const base = new URL('vendor/mediapipe/', location.href).href;
+  onStatus('Loading the pose model (first time only, about 24 MB)...');
+  const vision = await import(base + 'vision_bundle.js');
+  const files = await vision.FilesetResolver.forVisionTasks(base + 'wasm');
+  onStatus('Starting the pose model...');
+  // CPU + IMAGE mode: every frame is judged on its own, so the same video gives the same numbers.
+  poseLm = await vision.PoseLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: base + 'pose_landmarker_full.task', delegate: 'CPU' }, runningMode: 'IMAGE', numPoses: 1
+  });
+  return poseLm;
+}
+function seekTo(v, t) {
+  return new Promise(res => {
+    let done = false; const fin = () => { if (done) return; done = true; v.removeEventListener('seeked', fin); res(); };
+    v.addEventListener('seeked', fin); setTimeout(fin, 3000);
+    v.currentTime = Math.min(Math.max(0, t), Math.max(0, v.duration - 0.001));
+  });
+}
+function openVideo(file) {
+  return new Promise((res, rej) => {
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'auto';
+    v.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;';
+    document.body.appendChild(v);
+    const url = URL.createObjectURL(file);
+    v.onloadeddata = async () => { try { await v.play(); } catch (e) {} v.pause(); res({ v, close: () => { v.removeAttribute('src'); v.load(); v.remove(); URL.revokeObjectURL(url); } }); };
+    v.onerror = () => { v.remove(); URL.revokeObjectURL(url); rej(new Error('This video could not be opened.')); };
+    v.src = url;
+  });
+}
+// One frame: draw (at most 960 px on the long side), run pose, return pixel landmarks + 3D world points.
+function poseAt(lm, v, cv) {
+  const res = lm.detect(cv);
+  const p = res.landmarks && res.landmarks[0], w = res.worldLandmarks && res.worldLandmarks[0];
+  if (!p) return { lm: null };
+  return { lm: p.map(q => [q.x * cv.width, q.y * cv.height, q.visibility == null ? 1 : q.visibility]), world: w ? w.map(q => [q.x, q.y, q.z]) : null };
+}
+function frameCanvas(v) {
+  const k = Math.min(1, 960 / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+  return c;
+}
+async function sampleFrames(v, lm, t0, t1, step, onStep) {
+  const cv = frameCanvas(v), ctx = cv.getContext('2d'), out = [];
+  for (let t = t0, i = 0; t <= t1 + 1e-9; t = t0 + (++i) * step) {
+    await seekTo(v, t); ctx.drawImage(v, 0, 0, cv.width, cv.height);
+    out.push(Object.assign({ t: Math.round(t * 1000) / 1000 }, poseAt(lm, v, cv)));
+    if (onStep) onStep(t);
+  }
+  return { frames: out, W: cv.width, H: cv.height };
+}
+// Coarse pass at 10 per second to find the swing, then 60 per second around it.
+async function runPose(file, onStatus) {
+  const lm = await getPose(onStatus);
+  onStatus('Opening the video...');
+  const { v, close } = await openVideo(file);
+  try {
+    if (!(v.duration > 0)) throw new Error('This video has no length.');
+    if (v.duration > 60) throw new Error('The video is ' + Math.round(v.duration) + ' s long. Trim it to one swing (under 60 s) in Photos first.');
+    const coarse = await sampleFrames(v, lm, 0, v.duration, 0.1, t => onStatus('Finding the swing... ' + Math.round(100 * t / v.duration) + '%'));
+    const ph = RNS.detectPhases(coarse.frames);
+    // Window from ~1.8 s before the fastest hand movement to ~1 s after.
+    const hy = coarse.frames.map(f => f.lm ? (f.lm[15][1] + f.lm[16][1]) / 2 : null);
+    let best = -1, bestV = 0;
+    for (let i = 1; i < hy.length; i++) if (hy[i] != null && hy[i - 1] != null && Math.abs(hy[i] - hy[i - 1]) > bestV) { bestV = Math.abs(hy[i] - hy[i - 1]); best = i; }
+    const tc = ph.ok ? ph.t.impact : best >= 0 ? coarse.frames[best].t : v.duration / 2;
+    const t0 = Math.max(0, tc - 2.6), t1 = Math.min(v.duration, tc + 1.0);
+    const fine = await sampleFrames(v, lm, t0, t1, 1 / 60, t => onStatus('Measuring... ' + Math.round(100 * (t - t0) / (t1 - t0)) + '%'));
+    return Object.assign(fine, { duration: v.duration, video: v, close });
+  } catch (e) { close(); throw e; }
+}
+
+const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [0, 11], [0, 12]];
+function drawSkeleton(ctx, pts, W, H) {
+  ctx.lineWidth = Math.max(2, W / 200); ctx.lineCap = 'round';
+  BONES.forEach(([a, b]) => {
+    const p = pts[a], q = pts[b]; if (!p || !q) return;
+    ctx.strokeStyle = Math.min(p[2], q[2]) >= 0.5 ? '#3aa56b' : '#e0a100';
+    ctx.beginPath(); ctx.moveTo(p[0] * W, p[1] * H); ctx.lineTo(q[0] * W, q[1] * H); ctx.stroke();
+  });
+  [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28].forEach(i => {
+    const p = pts[i]; if (!p) return;
+    ctx.fillStyle = p[2] >= 0.5 ? '#ffffff' : '#e0a100';
+    ctx.beginPath(); ctx.arc(p[0] * W, p[1] * H, Math.max(3, W / 120), 0, 7); ctx.fill();
+  });
+}
+// Video frame + skeleton -> image kept in memory for this screen only (never saved).
+async function keyImage(v, t, frame, W, H) {
+  await seekTo(v, t);
+  const k = Math.min(1, 360 / Math.max(W, H)), c = document.createElement('canvas');
+  c.width = Math.round(W * k); c.height = Math.round(H * k);
+  const ctx = c.getContext('2d'); ctx.drawImage(v, 0, 0, c.width, c.height);
+  if (frame && frame.lm) drawSkeleton(ctx, frame.lm.map(p => [p[0] / W, p[1] / H, p[2]]), c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.8);
+}
+function stickImage(pose, aspect) { // saved pose only, on a blank background
+  const H = 240, W = Math.round(H * (aspect || 0.5625)), c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#18211b'; ctx.fillRect(0, 0, W, H);
+  if (pose) drawSkeleton(ctx, pose, W, H);
+  return c.toDataURL('image/png');
+}
+
+async function startSwing(file) {
+  const club = sw.club, angleChoice = sw.angleChoice, twice = sw.twice;
+  sw = { status: 'working', progress: 'Starting...', club, angleChoice, twice };
+  render();
+  const setStatus = s => { sw.progress = s; const e = document.getElementById('sw-progress'); if (e) e.textContent = s; };
+  let run;
+  try {
+    const t0 = performance.now();
+    run = await runPose(file, setStatus);
+    if (twice) {
+      setStatus('Second run for the repeatability check...');
+      const again = await sampleFrames(run.video, poseLm, run.frames[0].t, run.frames[run.frames.length - 1].t, 1 / 60, t => setStatus('Second run... ' + Math.round(100 * (t - run.frames[0].t) / (run.frames[run.frames.length - 1].t - run.frames[0].t)) + '%'));
+      sw.frames2 = again.frames;
+    }
+    sw.frames = run.frames; sw.W = run.W; sw.H = run.H; sw.secs = Math.round((performance.now() - t0) / 100) / 10;
+    const addrGuess = RNS.detectPhases(run.frames);
+    sw.detected = addrGuess.ok ? RNS.detectAngle(run.frames[addrGuess.address]) : null;
+    sw.angle = angleChoice === 'auto' ? sw.detected : angleChoice;
+    swAnalyze();
+    setStatus('Drawing key frames...');
+    const ph = sw.result.phases;
+    sw.keyImgs = ph.ok ? [] : null;
+    if (ph.ok) for (const [name, i, t] of [['Address', ph.address, ph.t.address], ['Top', ph.top, ph.t.top], ['Impact', ph.impact, ph.t.impact]]) {
+      sw.keyImgs.push({ name, t: Math.round((t - run.frames[0].t) * 100) / 100, src: await keyImage(run.video, run.frames[i].t, run.frames[i], run.W, run.H) });
+    }
+    sw.status = 'result';
+  } catch (e) {
+    sw.status = 'error'; sw.error = (e && e.message) || 'Something went wrong.';
+    if (/fetch|import|load|network/i.test(sw.error)) sw.error = 'The pose model could not load. Connect to the internet once so it can download, then try again.';
+  } finally { if (run) run.close(); }
+  if (view === 'swing') render();
+}
+function swAnalyze() {
+  const hand = data.settings.hand === 'L' ? 'L' : 'R';
+  sw.result = RNS.analyze(sw.frames, { angle: sw.angle, hand });
+  sw.result2 = sw.frames2 ? RNS.analyze(sw.frames2, { angle: sw.angle, hand }) : null;
+}
+
+const fmtIn = pct => pct == null ? '-' : (Math.abs(pct * RNS.TORSO_IN / 100) < 0.05 ? '0' : (pct * RNS.TORSO_IN / 100).toFixed(1)) + ' in';
+function metricLines(m, angle, hand) {
+  const side = angle === 'dtl' ? ['toward the ball', 'away from the ball'] : ['toward the target', 'away from the target'];
+  const dir = (v, pair) => v == null ? '' : Math.abs(v) < 0.5 ? 'no shift' : fmtIn(Math.abs(v)) + ' ' + (v > 0 ? pair[0] : pair[1]);
+  const out = [];
+  Object.keys(RNS.METRICS).forEach(k => {
+    const d = RNS.METRICS[k], x = m[k];
+    let body;
+    if (!x || !x.ok) body = '<span class="cant">Can\'t tell</span> <span class="muted">' + esc(x ? x.reason : '') + '</span>';
+    else if (k === 'tempo') body = 'Backswing ' + x.backswing.toFixed(2) + ' s, downswing ' + x.downswing.toFixed(2) + ' s. Ratio <strong>' + x.ratio.toFixed(1) + ' : 1</strong>';
+    else if (k === 'head') body = 'By the top: ' + dir(x.sideTop, side) + '. At impact: ' + dir(x.sideImpact, side) + ', ' + (Math.abs(x.downImpact) < 0.5 ? 'same height' : fmtIn(Math.abs(x.downImpact)) + (x.downImpact > 0 ? ' lower' : ' higher')) + '.';
+    else if (k === 'hips') body = 'By the top: ' + dir(x.top, side) + '. At impact: ' + dir(x.impact, side) + '.';
+    else if (k === 'spine') body = 'Forward bend ' + x.address + '° at address, ' + x.top + '° at top, ' + x.impact + '° at impact: <strong>' + (x.changeImpact > 0 ? '+' : '') + x.changeImpact + '°</strong>' + (x.changeImpact < -3 ? ' (stood up)' : x.changeImpact > 3 ? ' (bent over more)' : '');
+    else if (k === 'leadArm') body = '<strong>' + x.bend + '°</strong> of bend' + (x.source === '2d' ? ' (2D only)' : ' (depth estimated, rough)');
+    out.push('<div class="metric"><div class="mk">' + esc(d.label) + '</div><div>' + body + '</div><div class="muted small">' + esc(d.need) + '</div></div>');
+  });
+  return out.join('') + '<p class="muted small">Inches assume a ' + RNS.TORSO_IN + '-inch shoulder-to-hip length. They are for comparing your own swings, not exact measurements.</p>';
+}
+function fmtFlat(k, v) { return v == null ? '-' : k === 'tempoRatio' ? v.toFixed(1) : k === 'backswing' || k === 'downswing' ? v.toFixed(2) + ' s' : /head|hip/.test(k) ? fmtIn(v) : Math.round(v) + '°'; }
+function compareTable(metrics, club, angle) {
+  const st = RNS.baselineStats(data.swings, club, angle);
+  if (!st.n) return '<p class="muted">No baseline yet for ' + esc(club) + ' (' + (angle === 'dtl' ? 'down-the-line' : 'face-on') + '). Save good swings as baseline to compare.</p>';
+  const c = RNS.compare(metrics, st);
+  const rows = Object.keys(c).map(k => '<tr><td>' + esc(RNS.FLAT_LABEL[k].replace(/ \(.*\)/, '')) + '</td><td>' + fmtFlat(k, c[k].value) + '</td><td>' + fmtFlat(k, c[k].base) + '</td><td class="v-' + c[k].verdict + '">' +
+    ({ usual: 'Usual', different: 'Different', noisy: 'Too noisy' })[c[k].verdict] + '</td></tr>').join('');
+  return '<p class="muted">Compared with your ' + st.n + ' baseline swing' + (st.n > 1 ? 's' : '') + ' (' + esc(club) + ', ' + (angle === 'dtl' ? 'down-the-line' : 'face-on') + '). "Different" = outside your usual spread and big enough to matter.</p>' +
+    '<table><thead><tr><th>Measure</th><th>This</th><th>Baseline</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+function repeatTable() {
+  const d = RNS.diffRuns(sw.result.metrics, sw.result2.metrics), keys = Object.keys(d);
+  if (!keys.length) return '';
+  const worst = keys.filter(k => d[k] != null && d[k] > RNS.ACT[k] / 2);
+  return '<h3>Repeatability: same video, two runs</h3><table><thead><tr><th>Measure</th><th>Difference</th></tr></thead><tbody>' +
+    keys.map(k => '<tr><td>' + esc(RNS.FLAT_LABEL[k]) + '</td><td>' + (d[k] == null ? 'only one run measured it' : d[k]) + '</td></tr>').join('') + '</tbody></table>' +
+    '<p class="muted">' + (worst.length ? 'Not repeatable enough: ' + worst.map(k => RNS.FLAT_LABEL[k]).join(', ') + '.' : 'Both runs agree. Next test: several similar swings.') + '</p>';
+}
+
+function swingView() {
+  const hand = data.settings.hand === 'L' ? 'L' : 'R';
+  if (!sw) sw = { status: 'idle', club: data.settings.bag.find(c => /7 ?iron/i.test(c)) || data.settings.bag[0], angleChoice: 'auto', twice: false };
+  let h = '';
+  if (sw.status === 'working') return '<section class="card"><h2>Analyzing</h2><p id="sw-progress">' + esc(sw.progress) + '</p><p class="muted">The video stays on this phone and is not saved. Keep the app open.</p></section>';
+  if (sw.status === 'result') {
+    const m = sw.result.metrics;
+    h += '<section class="card"><h2>Swing results</h2>' +
+      '<label>Camera angle<select data-act="swangle"><option value="">Unknown</option><option value="face"' + (sw.angle === 'face' ? ' selected' : '') + '>Face-on</option><option value="dtl"' + (sw.angle === 'dtl' ? ' selected' : '') + '>Down-the-line</option></select></label>' +
+      (sw.angleChoice === 'auto' ? '<p class="muted small">' + (sw.detected ? 'Detected ' + (sw.detected === 'face' ? 'face-on' : 'down-the-line') + '. Change it if wrong.' : 'Could not tell the camera angle. Pick it above.') + '</p>' : '') +
+      (sw.keyImgs ? '<div class="keys">' + sw.keyImgs.map(k => '<figure><img src="' + k.src + '" alt="' + k.name + ' with detected skeleton"><figcaption>' + k.name + ' ' + k.t.toFixed(2) + ' s</figcaption></figure>').join('') + '</div><p class="muted small">Check the skeleton matches your body, especially the arms at the top. Yellow = low confidence.</p>' : '') +
+      metricLines(m, sw.angle, hand) +
+      (sw.result.phases.ok && sw.angle ? compareTable(m, sw.club, sw.angle) : '') +
+      (sw.result2 ? repeatTable() : '') +
+      '<p class="muted small">Analyzed ' + sw.frames.length + ' frames in ' + sw.secs + ' s. Nothing here measures club face, swing path or contact.</p>' +
+      '<label>Notes<textarea id="sw-notes" rows="2" maxlength="400"></textarea></label>' +
+      (sw.result.phases.ok ? '<button class="primary" data-act="swsave" data-base="1">Save as baseline (good swing)</button><button data-act="swsave" data-base="0">Save</button>' : '') +
+      '<button data-act="swdiscard">Discard</button></section>';
+    return h;
+  }
+  h += '<section class="card"><h2>Analyze a swing</h2>' + (sw.status === 'error' ? '<div class="banner warn">' + esc(sw.error) + '</div>' : '') +
+    '<div class="row"><label>Club<select data-act="swclub">' + data.settings.bag.map(c => '<option' + (c === sw.club ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
+    '<label>Camera<select data-act="swanglechoice"><option value="auto">Detect</option><option value="face"' + (sw.angleChoice === 'face' ? ' selected' : '') + '>Face-on</option><option value="dtl"' + (sw.angleChoice === 'dtl' ? ' selected' : '') + '>Down-the-line</option></select></label></div>' +
+    '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run twice to check repeatability (slower)</label>' +
+    '<label class="file">Choose a swing video<input type="file" accept="video/*" data-act="swfile"></label>' +
+    '<details><summary>How to film</summary><ul class="tips"><li>One swing per video, a second or two of standing still before it. Trim in Photos.</li>' +
+    '<li>Phone on a stand at hip height, level, 3-4 m away. Whole body in frame, club head too.</li>' +
+    '<li>Face-on: in front of you, square to your chest. Down-the-line: behind your hands, looking down the target line.</li>' +
+    '<li>Back camera, normal video at 60 fps (Settings, Camera, Record Video). Not slo-mo: it changes timing.</li>' +
+    '<li>Good light and clothes that contrast with the background help the skeleton.</li>' +
+    '<li>' + (hand === 'L' ? 'Set to left-handed.' : 'Set to right-handed.') + ' Change in Settings.</li></ul></details></section>';
+  h += swingHistory();
+  return h;
+}
+function swingHistory() {
+  const list = data.swings.slice().sort((a, b) => a.date < b.date ? 1 : -1);
+  if (!list.length) return '<section class="card"><h2>Saved swings</h2><p class="muted">None yet.</p></section>';
+  let h = '<section class="card"><h2>Baselines</h2>';
+  const groups = {};
+  data.swings.filter(s => s.baseline && s.angle).forEach(s => { groups[s.club + '|' + s.angle] = 1; });
+  const keys = Object.keys(groups);
+  if (!keys.length) h += '<p class="muted">Mark good swings as baseline to build one per club and camera angle.</p>';
+  keys.forEach(g => {
+    const [club, angle] = g.split('|'), st = RNS.baselineStats(data.swings, club, angle);
+    h += '<h3>' + esc(club) + ', ' + (angle === 'dtl' ? 'down-the-line' : 'face-on') + ' <span class="pill">' + st.n + ' swing' + (st.n > 1 ? 's' : '') + '</span></h3><table><tbody>' +
+      Object.keys(st.metrics).map(k => { const x = st.metrics[k]; return '<tr><td>' + esc(RNS.FLAT_LABEL[k]) + '</td><td>' + fmtFlat(k, x.mean) + (x.sd != null ? ' ± ' + fmtFlat(k, x.sd).replace(/^-/, '') : '') + (x.noisy ? ' <span class="pill warnpill">too noisy</span>' : '') + '</td></tr>'; }).join('') +
+      '</tbody></table>' + (st.n < 3 ? '<p class="muted small">Save at least 3 baseline swings to see how much they vary.</p>' : '');
+  });
+  h += '</section><section class="card"><h2>Saved swings</h2>';
+  list.slice(0, 30).forEach(s => {
+    const f = RNS.flat(s.metrics);
+    const bits = Object.keys(f).slice(0, 4).map(k => RNS.FLAT_LABEL[k].replace(/ \(.*\)/, '') + ' ' + fmtFlat(k, f[k]));
+    h += '<div class="item"><div><strong>' + esc(s.date) + '</strong> ' + esc(s.club) + ', ' + (s.angle === 'dtl' ? 'down-the-line' : s.angle === 'face' ? 'face-on' : 'angle unknown') + (s.baseline ? ' <span class="pill">baseline</span>' : '') +
+      '<br><span class="muted">' + esc(bits.join(' · ') || 'No measurements') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span>' +
+      (swShow === s.id && s.poses ? '<div class="keys">' + ['address', 'top', 'impact'].map(n => '<figure><img src="' + stickImage(s.poses[n], s.aspect) + '" alt="' + n + ' pose"><figcaption>' + n + '</figcaption></figure>').join('') + '</div>' : '') +
+      '</div><div class="btncol"><button data-act="swtoggle" data-id="' + esc(s.id) + '">' + (s.baseline ? 'Unmark' : 'Baseline') + '</button>' +
+      (s.poses ? '<button data-act="swshow" data-id="' + esc(s.id) + '">' + (swShow === s.id ? 'Hide' : 'Poses') + '</button>' : '') +
+      '<button class="danger" data-act="swdel" data-id="' + esc(s.id) + '">Delete</button></div></div>';
+  });
+  return h + '</section>';
+}
+function saveSwing(baseline) {
+  const ph = sw.result.phases, fr = sw.frames;
+  const pose = i => RNS.packPose(fr[i] && fr[i].lm, sw.W, sw.H);
+  const m = JSON.parse(JSON.stringify(sw.result.metrics));
+  data.swings.push({ id: uid(), date: todayStr(), club: sw.club, angle: sw.angle || null, hand: data.settings.hand === 'L' ? 'L' : 'R', baseline: !!baseline,
+    notes: (document.getElementById('sw-notes') || {}).value || '', metrics: m,
+    poses: { address: pose(ph.address), top: pose(ph.top), impact: pose(ph.impact) }, aspect: Math.round(sw.W / sw.H * 1000) / 1000, samples: fr.length, fps: 60 });
+  if (save()) notice = 'Swing saved' + (baseline ? ' as baseline' : '') + '. The video was not kept.';
+  const keep = { club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice };
+  sw = Object.assign({ status: 'idle' }, keep); render();
+}
+
 function settingsView() {
   const g = data.settings.goals;
   const f = (n, l, v) => '<label>' + l + '<input type="number" name="' + n + '" step="any" value="' + esc(v) + '"></label>';
@@ -658,6 +921,7 @@ function settingsView() {
     f('putts', 'Putts per 18', g.putts) + f('threePutts', '3-putts per 18', g.threePutts) + f('penalties', 'Penalty strokes per 18', g.penalties) +
     f('firPct', 'Fairways hit %', g.firPct) + f('girPct', 'Greens in regulation %', g.girPct) + f('scramblePct', 'Up-and-down %', g.scramblePct) +
     '<label>Clubs in your bag (comma separated)<textarea name="bag" rows="3">' + esc(data.settings.bag.join(', ')) + '</textarea></label>' +
+    '<label>I swing<select name="hand"><option value="R"' + (data.settings.hand !== 'L' ? ' selected' : '') + '>Right-handed</option><option value="L"' + (data.settings.hand === 'L' ? ' selected' : '') + '>Left-handed</option></select></label>' +
     '<button type="submit" class="primary">Save settings</button></form></section>' +
     '<section class="card"><h2>Backup</h2><p class="muted">Your data stays on this device. Export a backup often, especially before clearing Safari data or changing phones.</p>' +
     '<button data-act="exportjson" class="primary">Export backup (JSON)</button> <button data-act="exportcsv">Export CSV files</button>' +
@@ -667,7 +931,7 @@ function settingsView() {
 }
 
 function render() {
-  const views = { home: homeView, rounds: roundsView, practice: practiceView, clubs: clubsView, settings: settingsView, import: importView };
+  const views = { home: homeView, rounds: roundsView, practice: practiceView, clubs: clubsView, settings: settingsView, import: importView, swing: swingView };
   $app.innerHTML = (notice ? '<div class="banner warn">' + esc(notice) + '</div>' : '') + (views[view] || homeView)();
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === (view === 'import' ? 'practice' : view)));
   notice = '';
@@ -749,6 +1013,7 @@ function submitGoals(form) {
   ['putts', 'threePutts', 'penalties', 'firPct', 'girPct', 'scramblePct'].forEach(k => { const v = num(fieldVal(form, k), NaN); if (Number.isFinite(v) && v >= 0) g[k] = v; });
   const bag = fieldVal(form, 'bag').split(',').map(s => s.trim()).filter(Boolean).slice(0, 30);
   if (bag.length) data.settings.bag = bag;
+  data.settings.hand = fieldVal(form, 'hand') === 'L' ? 'L' : 'R';
   if (save()) notice = 'Settings saved.';
   render();
 }
@@ -763,6 +1028,8 @@ document.addEventListener('click', e => {
   const nav = e.target.closest('nav button');
   if (nav) {
     if (view === 'import' && imp && imp.status === 'review' && !confirm('Leave without saving this range session?')) return;
+    if (view === 'swing' && sw && sw.status === 'result' && nav.dataset.view !== 'swing' && !confirm('Leave without saving this swing?')) return;
+    if (sw && sw.status === 'result' && nav.dataset.view !== 'swing') sw = null;
     view = nav.dataset.view; prefill = {}; imp = null; render(); return;
   }
   const b = e.target.closest('[data-act]'); if (!b || b.tagName === 'SELECT' || b.tagName === 'INPUT') return;
@@ -779,6 +1046,11 @@ document.addEventListener('click', e => {
   }
   else if (act === 'impcancel') { if (confirm('Discard this range session?')) { imp = null; view = 'practice'; render(); } }
   else if (act === 'delimport') { if (confirm('Delete this range session?')) { data.imports = data.imports.filter(r => r.id !== b.dataset.id); save(); render(); } }
+  else if (act === 'swsave') saveSwing(b.dataset.base === '1');
+  else if (act === 'swdiscard') { if (confirm('Discard this swing?')) { sw = { status: 'idle', club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice }; render(); } }
+  else if (act === 'swtoggle') { const s = data.swings.find(x => x.id === b.dataset.id); if (s) { s.baseline = !s.baseline; save(); render(); } }
+  else if (act === 'swshow') { swShow = swShow === b.dataset.id ? null : b.dataset.id; const y = window.scrollY; render(); window.scrollTo(0, y); }
+  else if (act === 'swdel') { if (confirm('Delete this swing?')) { data.swings = data.swings.filter(x => x.id !== b.dataset.id); save(); render(); } }
   else if (act === 'delshot') { data.shots = data.shots.filter(r => r.id !== b.dataset.id); save(); render(); }
   else if (act === 'exportjson') {
     const day = todayStr();
@@ -794,6 +1066,7 @@ document.addEventListener('click', e => {
       { name: 'rounds.csv', text: toCSV(data.rounds, ['date', 'course', 'holes', 'score', 'par', 'putts', 'threePutts', 'penalties', 'fwHit', 'fwTotal', 'gir', 'udMade', 'udAtt', 'notes']), type: 'text/csv' },
       { name: 'practice.csv', text: toCSV(data.sessions, ['date', 'cat', 'minutes', 'drillId', 'made', 'attempts', 'notes']), type: 'text/csv' },
       { name: 'distances.csv', text: toCSV(data.shots, ['date', 'club', 'dist']), type: 'text/csv' },
+      { name: 'swings.csv', text: toCSV(data.swings.map(s => Object.assign({ date: s.date, club: s.club, angle: s.angle, baseline: s.baseline ? 'yes' : '', notes: s.notes }, RNS.flat(s.metrics))), ['date', 'club', 'angle', 'baseline', 'tempoRatio', 'backswing', 'downswing', 'headSide', 'headVert', 'hipSway', 'spineChange', 'leadArm', 'notes']), type: 'text/csv' },
       { name: 'range-sessions.csv', text: toCSV([].concat.apply([], data.imports.map(i => i.clubs.map(c => ({ date: i.date, club: c.club, shots: c.shots, carry: c.carry, total: c.total, minutes: i.minutes, notes: i.notes })))), ['date', 'club', 'shots', 'carry', 'total', 'minutes', 'notes']), type: 'text/csv' }
     ]);
   }
@@ -807,6 +1080,11 @@ document.addEventListener('change', e => {
   else if (t.dataset && t.dataset.act === 'catchange') {
     const sel = t.form.elements.drillId; if (sel) sel.innerHTML = drillOptions(t.value, null);
   }
+  else if (t.dataset && t.dataset.act === 'swclub') sw.club = t.value;
+  else if (t.dataset && t.dataset.act === 'swanglechoice') sw.angleChoice = t.value;
+  else if (t.dataset && t.dataset.act === 'swtwice') sw.twice = t.checked;
+  else if (t.dataset && t.dataset.act === 'swfile' && t.files && t.files[0]) { const f = t.files[0]; t.value = ''; startSwing(f); }
+  else if (t.dataset && t.dataset.act === 'swangle') { sw.angle = t.value || null; swAnalyze(); const y = window.scrollY; render(); window.scrollTo(0, y); }
   else if (t.dataset && t.dataset.act === 'rangeclub') { rangeClub = t.value; const c = document.getElementById('range-chart'); if (c) c.innerHTML = rangeChart(); }
   else if (t.dataset && t.dataset.act === 'shots' && t.files && t.files.length) { const files = Array.from(t.files); t.value = ''; startImport(files); }
   else if (t.dataset && t.dataset.act === 'impmode') {
@@ -841,13 +1119,11 @@ document.addEventListener('focusout', () => setTimeout(() => { if (!isField(docu
 
 /* ---------- boot ---------- */
 function boot() { load(); render(); }
-if (RNI) boot();
-else {
-  const sc = document.createElement('script'); sc.src = 'import.js';
-  sc.onload = () => { RNI = root.RNImport; boot(); };
-  sc.onerror = () => { $app.innerHTML = '<div class="banner warn">Part of the app did not load. Check your connection and reopen the app.</div>'; };
-  document.head.appendChild(sc);
-}
+// index.html loads these first; fetch any that a stale cached index.html left out.
+const missing = [['import.js', 'RNImport'], ['swing.js', 'RNSwing']].filter(m => !root[m[1]]);
+Promise.all(missing.map(m => new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = m[0]; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); })))
+  .then(() => { RNI = root.RNImport; RNS = root.RNSwing; boot(); })
+  .catch(() => { $app.innerHTML = '<div class="banner warn">Part of the app did not load. Check your connection and reopen the app.</div>'; });
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
 
