@@ -1,0 +1,525 @@
+(function (root) {
+'use strict';
+
+/* ---------- constants ---------- */
+const KEY = 'rangenotes.v1';
+const CATS = ['putting', 'chipping', 'wedges', 'irons', 'driving'];
+const LABEL = { putting: 'Putting', chipping: 'Chipping', wedges: 'Wedges', irons: 'Irons', driving: 'Driving' };
+// Rough starting split of practice time. A heuristic, not a rule.
+const SHARE = { putting: 0.30, chipping: 0.30, wedges: 0.15, irons: 0.10, driving: 0.15 };
+
+const DRILLS = [
+  { id: 'p3', cat: 'putting', name: 'Three-foot gate', attempts: 10, unit: 'made',
+    how: 'Mark a spot 3 ft from a hole. Hit 10 putts. Count the makes.' },
+  { id: 'p6', cat: 'putting', name: 'Six-foot test', attempts: 10, unit: 'made',
+    how: 'Hit 10 putts from 6 ft. Count the makes.' },
+  { id: 'plag', cat: 'putting', name: 'Lag to the circle', attempts: 10, unit: 'inside circle',
+    how: 'Lay a 3-ft circle around a hole with tees or coins. Hit 10 putts from about 30 ft. Count balls that finish inside the circle.' },
+  { id: 'p2', cat: 'putting', name: 'Two-putt ladder', attempts: 9, unit: 'two-putts or better',
+    how: 'Hit 9 putts: three each from 15, 25 and 35 ft. Play each out. Count holes finished in two putts or fewer.' },
+  { id: 'c6', cat: 'chipping', name: 'Chip to six feet', attempts: 10, unit: 'inside 6 ft',
+    how: 'Hit 10 chips from just off the green to a pin about 10 yards away. Count balls that finish within 6 ft.' },
+  { id: 'cud', cat: 'chipping', name: 'Up-and-down game', attempts: 9, unit: 'up-and-downs',
+    how: 'Drop 9 balls in different spots around the green. Play each out until holed. Count up-and-downs (chip plus one putt).' },
+  { id: 'wd', cat: 'wedges', name: 'Wedge distance ladder', attempts: 15, unit: 'within 10 yds',
+    how: 'Pick targets at 40, 60 and 80 yards. Hit 5 balls at each. Count balls that finish within 10 yards of the target distance.' },
+  { id: 'i7', cat: 'irons', name: 'Seven-iron target', attempts: 10, unit: 'on target',
+    how: 'Choose a target near your 7-iron distance. Hit 10 balls. Count balls that finish within 15 yards left or right of it.' },
+  { id: 'd30', cat: 'driving', name: 'Fairway corridor', attempts: 10, unit: 'in corridor',
+    how: 'Pick a target line and imagine a 30-yard-wide fairway. Hit 10 drivers. Count balls that stay in the corridor.' }
+];
+
+function defaults() {
+  return {
+    v: 1,
+    settings: {
+      bag: ['Driver', '3 Wood', '5 Wood', '4 Hybrid', '5 Iron', '6 Iron', '7 Iron', '8 Iron', '9 Iron', 'PW', 'GW', 'SW', 'LW'],
+      // Starter goals for a 20-30 handicap. Edit them in Settings.
+      goals: { putts: 38, threePutts: 3, penalties: 3, firPct: 40, girPct: 15, scramblePct: 20 }
+    },
+    rounds: [], sessions: [], shots: [], lastBackup: null
+  };
+}
+
+/* ---------- helpers ---------- */
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = (v, d = 0) => { const n = parseFloat(v); return Number.isFinite(n) ? n : d; };
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const r1 = x => Math.round(x * 10) / 10;
+const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+function median(a) {
+  if (!a.length) return null;
+  const s = a.slice().sort((x, y) => x - y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+function todayStr(d) {
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function parseDay(s) { const p = String(s).split('-').map(Number); return new Date(p[0], (p[1] || 1) - 1, p[2] || 1); }
+const byDateAsc = (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
+const byDateDesc = (a, b) => byDateAsc(b, a);
+const drillById = id => DRILLS.find(d => d.id === id);
+
+/* ---------- stats ---------- */
+function summarize(rounds) {
+  if (!rounds.length) return null;
+  let holes = 0, putts = 0, three = 0, pen = 0, fwHit = 0, fwTot = 0, gir = 0, udM = 0, udA = 0, score18 = 0;
+  for (const r of rounds) {
+    holes += r.holes; putts += r.putts; three += r.threePutts; pen += r.penalties;
+    fwHit += r.fwHit; fwTot += r.fwTotal; gir += r.gir; udM += r.udMade; udA += r.udAtt;
+    score18 += r.score * 18 / r.holes;
+  }
+  const f = 18 / holes;
+  return {
+    n: rounds.length, holes,
+    score18: score18 / rounds.length,
+    putts18: putts * f, three18: three * f, pen18: pen * f,
+    firPct: fwTot ? 100 * fwHit / fwTot : null,
+    girPct: 100 * gir / holes,
+    scramblePct: udA ? 100 * udM / udA : null
+  };
+}
+
+function minutesByCat(sessions, days, now) {
+  const out = {}; CATS.forEach(c => out[c] = 0);
+  const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+  for (const s of sessions) if (s.cat in out && parseDay(s.date) >= cutoff) out[s.cat] += num(s.minutes);
+  return out;
+}
+
+// Heuristic gap scores per practice category. 0 = at goal. Higher = bigger shortfall.
+// Divisors turn counts into a comparable 0..1 scale (6 extra putts, 3 extra 3-putts, 3 extra penalties = 1.0).
+function categoryGaps(sum, goals) {
+  const gap = {}, why = {};
+  CATS.forEach(c => { gap[c] = 0; why[c] = []; });
+  if (!sum) return { gap, why };
+  const up = (a, t, scale) => Math.max(0, (a - t) / scale);
+  const down = (a, t) => t > 0 ? Math.max(0, (t - a) / t) : 0;
+  gap.putting += up(sum.putts18, goals.putts, 6);
+  gap.putting += up(sum.three18, goals.threePutts, 3);
+  why.putting.push('Putts per 18: ' + r1(sum.putts18) + ' (goal ' + goals.putts + ')');
+  why.putting.push('3-putts per 18: ' + r1(sum.three18) + ' (goal ' + goals.threePutts + ')');
+  gap.driving += up(sum.pen18, goals.penalties, 3);
+  why.driving.push('Penalty strokes per 18: ' + r1(sum.pen18) + ' (goal ' + goals.penalties + ')');
+  if (sum.firPct != null) {
+    gap.driving += down(sum.firPct, goals.firPct);
+    why.driving.push('Fairways hit: ' + Math.round(sum.firPct) + '% (goal ' + goals.firPct + '%)');
+  }
+  const gg = down(sum.girPct, goals.girPct);
+  gap.irons += gg * 0.5; gap.wedges += gg * 0.5;
+  const girLine = 'Greens in regulation: ' + Math.round(sum.girPct) + '% (goal ' + goals.girPct + '%)';
+  why.irons.push(girLine); why.wedges.push(girLine);
+  if (sum.scramblePct != null) {
+    gap.chipping += down(sum.scramblePct, goals.scramblePct);
+    why.chipping.push('Up-and-downs: ' + Math.round(sum.scramblePct) + '% (goal ' + goals.scramblePct + '%)');
+  }
+  return { gap, why };
+}
+
+function pickDrills(cat, sessions, count) {
+  const last = {};
+  sessions.forEach(s => { if (s.drillId && (!last[s.drillId] || s.date > last[s.drillId])) last[s.drillId] = s.date; });
+  return DRILLS.filter(d => d.cat === cat).sort((a, b) => {
+    const x = last[a.id] || '', y = last[b.id] || '';
+    return x < y ? -1 : x > y ? 1 : 0;
+  }).slice(0, count);
+}
+
+function buildPlan(data, now, minutes) {
+  now = now || new Date(); minutes = minutes || 45;
+  const recent = data.rounds.slice().sort(byDateDesc).slice(0, 5);
+  const sum = summarize(recent);
+  const { gap, why } = categoryGaps(sum, data.settings.goals);
+  const mins = minutesByCat(data.sessions, 14, now);
+  const total = CATS.reduce((a, c) => a + mins[c], 0);
+  const rows = CATS.map(c => {
+    const actual = total ? mins[c] / total : 0;
+    const lack = Math.max(0, SHARE[c] - actual);
+    return { cat: c, gap: gap[c], lack, score: gap[c] + 2 * lack, why: why[c], minutes14: mins[c] };
+  }).sort((a, b) => b.score - a.score);
+  const first = Math.round(minutes * 0.6 / 5) * 5, second = minutes - first;
+  const picks = rows.slice(0, 2).map((r, i) => ({
+    cat: r.cat, minutes: i === 0 ? first : second,
+    drills: pickDrills(r.cat, data.sessions, (i === 0 ? first : second) >= 25 ? 2 : 1),
+    why: r.why, gap: r.gap, minutes14: r.minutes14
+  }));
+  return { picks, rows, rounds: recent.length, usedRounds: !!sum };
+}
+
+function drillHistory(sessions, drillId) {
+  return sessions.filter(s => s.drillId === drillId && s.attempts > 0).sort(byDateAsc)
+    .map(s => ({ date: s.date, made: s.made, attempts: s.attempts, pct: 100 * s.made / s.attempts }));
+}
+function drillSummary(h) {
+  if (!h.length) return null;
+  const pcts = h.map(x => x.pct);
+  const first = mean(pcts.slice(0, 3)), last = mean(pcts.slice(-3));
+  return { n: h.length, best: Math.max.apply(null, pcts), last: pcts[pcts.length - 1], first, recent: last, change: h.length >= 4 ? last - first : null };
+}
+
+function clubStats(shots, club) {
+  const all = shots.filter(s => s.club === club).map(s => s.dist);
+  const last = all.slice(-10);
+  if (!all.length) return { club, n: 0 };
+  return { club, n: all.length, avg: mean(last), med: median(last), min: Math.min.apply(null, last), max: Math.max.apply(null, last) };
+}
+
+function csvCell(v) {
+  if (v == null) return '';
+  let s = String(v);
+  if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = "'" + s;
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function toCSV(rows, cols) {
+  return [cols.join(',')].concat(rows.map(r => cols.map(c => csvCell(r[c])).join(','))).join('\n');
+}
+
+function sanitize(raw) {
+  const d = defaults();
+  if (!raw || typeof raw !== 'object') return d;
+  const arr = x => Array.isArray(x) ? x : [];
+  if (raw.settings && typeof raw.settings === 'object') {
+    if (Array.isArray(raw.settings.bag) && raw.settings.bag.length) d.settings.bag = raw.settings.bag.map(String).slice(0, 30);
+    if (raw.settings.goals && typeof raw.settings.goals === 'object') {
+      for (const k of Object.keys(d.settings.goals)) { const v = num(raw.settings.goals[k], NaN); if (Number.isFinite(v)) d.settings.goals[k] = v; }
+    }
+  }
+  d.rounds = arr(raw.rounds).filter(r => r && r.date && num(r.holes) > 0).map(r => ({
+    id: String(r.id || uid()), date: String(r.date), course: String(r.course || ''), holes: num(r.holes) === 9 ? 9 : 18,
+    score: num(r.score), par: num(r.par), putts: num(r.putts), threePutts: num(r.threePutts), fwHit: num(r.fwHit), fwTotal: num(r.fwTotal),
+    gir: num(r.gir), penalties: num(r.penalties), udMade: num(r.udMade), udAtt: num(r.udAtt), notes: String(r.notes || '')
+  }));
+  d.sessions = arr(raw.sessions).filter(s => s && s.date && s.cat in SHARE).map(s => ({
+    id: String(s.id || uid()), date: String(s.date), cat: s.cat, minutes: num(s.minutes), drillId: s.drillId ? String(s.drillId) : '',
+    made: num(s.made), attempts: num(s.attempts), notes: String(s.notes || '')
+  }));
+  d.shots = arr(raw.shots).filter(s => s && s.club && num(s.dist) > 0).map(s => ({ id: String(s.id || uid()), date: String(s.date || ''), club: String(s.club), dist: num(s.dist) }));
+  d.lastBackup = raw.lastBackup ? String(raw.lastBackup) : null;
+  return d;
+}
+
+function lineSvg(points, opts) {
+  opts = opts || {};
+  const w = 320, h = 130, padL = 30, padR = 10, padT = 12, padB = 22;
+  if (points.length < 2) return '<p class="muted">Add at least two entries to see a chart.</p>';
+  const ys = points.map(p => p.y);
+  let min = Math.min.apply(null, ys), max = Math.max.apply(null, ys);
+  if (min === max) { min -= 1; max += 1; }
+  const x = i => padL + (w - padL - padR) * i / (points.length - 1);
+  const y = v => padT + (h - padT - padB) * (1 - (v - min) / (max - min));
+  const pts = points.map((p, i) => x(i).toFixed(1) + ',' + y(p.y).toFixed(1)).join(' ');
+  const dots = points.map((p, i) => '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(p.y).toFixed(1) + '" r="3"></circle>').join('');
+  const suffix = opts.suffix || '';
+  return '<svg class="chart" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="' + esc(opts.label || 'chart') + '">' +
+    '<text x="2" y="' + (padT + 4) + '">' + r1(max) + suffix + '</text>' +
+    '<text x="2" y="' + (h - padB) + '">' + r1(min) + suffix + '</text>' +
+    '<polyline points="' + pts + '"></polyline>' + dots +
+    '<text x="' + padL + '" y="' + (h - 6) + '" class="axis">' + esc(points[0].x) + '</text>' +
+    '<text x="' + (w - padR) + '" y="' + (h - 6) + '" class="axis" text-anchor="end">' + esc(points[points.length - 1].x) + '</text></svg>';
+}
+
+const logic = { KEY, CATS, LABEL, SHARE, DRILLS, defaults, summarize, minutesByCat, categoryGaps, buildPlan, pickDrills, drillHistory, drillSummary, clubStats, toCSV, csvCell, sanitize, lineSvg, median, mean, todayStr, esc, num };
+root.RN = logic;
+if (typeof module !== 'undefined' && module.exports) module.exports = logic;
+if (typeof document === 'undefined' || !document.getElementById('app')) return;
+
+/* ---------- state ---------- */
+let data = defaults();
+let view = 'home';
+let notice = '';
+let prefill = {};
+let roundMetric = 'score18';
+
+function load() {
+  try { const raw = localStorage.getItem(KEY); if (raw) data = sanitize(JSON.parse(raw)); } catch (e) { data = defaults(); }
+}
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(data)); return true; }
+  catch (e) { notice = 'Could not save. Your browser storage may be full or blocked. Export a backup now.'; return false; }
+}
+
+/* ---------- views ---------- */
+const $app = document.getElementById('app');
+
+function backupBanner() {
+  if (!data.rounds.length && !data.sessions.length && !data.shots.length) return '';
+  const last = data.lastBackup ? parseDay(data.lastBackup) : null;
+  const days = last ? Math.floor((new Date() - last) / 86400000) : null;
+  if (days != null && days < 14) return '';
+  return '<div class="banner">Your data lives only on this phone. ' + (days == null ? 'You have never made a backup.' : 'Last backup ' + days + ' days ago.') +
+    ' <button data-act="goto" data-view="settings">Back up now</button></div>';
+}
+
+function homeView() {
+  const plan = buildPlan(data, new Date(), 45);
+  let h = backupBanner();
+  h += '<section class="card"><h2>Practice next (45 min)</h2>';
+  if (!plan.usedRounds) h += '<p class="muted">Log a few rounds and this plan will follow your numbers. Until then it uses a starter split that leans on putting and short game.</p>';
+  else h += '<p class="muted">Based on your last ' + plan.rounds + ' round' + (plan.rounds > 1 ? 's' : '') + ' and the last 14 days of practice. A simple rule-based guide, not a coach.</p>';
+  plan.picks.forEach(p => {
+    h += '<div class="pick"><h3>' + esc(LABEL[p.cat]) + ' <span class="pill">' + p.minutes + ' min</span></h3>';
+    if (p.why.length) h += '<ul class="why">' + p.why.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>';
+    if (!p.drills.length) h += '<p>Hit balls with a target and note carry distances in the Clubs tab.</p>';
+    p.drills.forEach(d => {
+      h += '<div class="drill"><strong>' + esc(d.name) + '</strong><p>' + esc(d.how) + '</p>' +
+        '<button data-act="logdrill" data-drill="' + d.id + '">Log result</button></div>';
+    });
+    h += '</div>';
+  });
+  h += '</section>';
+
+  const wk = minutesByCat(data.sessions, 7, new Date());
+  const totalWk = CATS.reduce((a, c) => a + wk[c], 0);
+  h += '<section class="card"><h2>Last 7 days</h2><p>' + totalWk + ' minutes of practice' + (totalWk ? ': ' + CATS.filter(c => wk[c]).map(c => LABEL[c] + ' ' + wk[c]).join(', ') : '') + '.</p></section>';
+
+  const rs = data.rounds.slice().sort(byDateAsc);
+  if (rs.length) {
+    const s = summarize(rs.slice(-5));
+    h += '<section class="card"><h2>Recent rounds (last ' + Math.min(5, rs.length) + ')</h2><div class="grid3">' +
+      stat('Avg score (18)', r1(s.score18)) + stat('Putts (18)', r1(s.putts18)) + stat('3-putts (18)', r1(s.three18)) +
+      stat('Fairways', s.firPct == null ? '-' : Math.round(s.firPct) + '%') + stat('GIR', Math.round(s.girPct) + '%') +
+      stat('Up-and-down', s.scramblePct == null ? '-' : Math.round(s.scramblePct) + '%') + '</div></section>';
+  }
+  return h;
+}
+const stat = (k, v) => '<div class="stat"><div class="v">' + esc(v) + '</div><div class="k">' + esc(k) + '</div></div>';
+
+function roundMetricPoint(r, m) {
+  const f = 18 / r.holes;
+  switch (m) {
+    case 'score18': return r.score * f;
+    case 'putts18': return r.putts * f;
+    case 'three18': return r.threePutts * f;
+    case 'pen18': return r.penalties * f;
+    case 'fir': return r.fwTotal ? 100 * r.fwHit / r.fwTotal : null;
+    case 'gir': return 100 * r.gir / r.holes;
+    default: return null;
+  }
+}
+const METRICS = { score18: 'Score (per 18)', putts18: 'Putts (per 18)', three18: '3-putts (per 18)', pen18: 'Penalties (per 18)', fir: 'Fairways hit %', gir: 'GIR %' };
+
+function roundsView() {
+  const p = prefill.round || {};
+  let h = backupBanner() + '<section class="card"><h2>Log a round</h2><form data-form="round">' +
+    '<label>Date<input type="date" name="date" value="' + esc(p.date || todayStr()) + '" required></label>' +
+    '<label>Course<input type="text" name="course" maxlength="60" placeholder="Course name"></label>' +
+    '<div class="row"><label>Holes<select name="holes"><option>18</option><option>9</option></select></label>' +
+    '<label>Score<input type="number" name="score" inputmode="numeric" min="1" required></label>' +
+    '<label>Par<input type="number" name="par" inputmode="numeric" value="72"></label></div>' +
+    '<div class="row"><label>Putts<input type="number" name="putts" inputmode="numeric" min="0" required></label>' +
+    '<label>3-putts<input type="number" name="threePutts" inputmode="numeric" min="0" value="0"></label>' +
+    '<label>Penalties<input type="number" name="penalties" inputmode="numeric" min="0" value="0"></label></div>' +
+    '<div class="row"><label>Fairways hit<input type="number" name="fwHit" inputmode="numeric" min="0" value="0"></label>' +
+    '<label>Fairways possible<input type="number" name="fwTotal" inputmode="numeric" min="0" value="14"></label>' +
+    '<label>Greens in reg.<input type="number" name="gir" inputmode="numeric" min="0" value="0"></label></div>' +
+    '<div class="row"><label>Up-and-downs made<input type="number" name="udMade" inputmode="numeric" min="0" value="0"></label>' +
+    '<label>Up-and-down tries<input type="number" name="udAtt" inputmode="numeric" min="0" value="0"></label></div>' +
+    '<label>Notes<textarea name="notes" rows="2" maxlength="400"></textarea></label>' +
+    '<p class="err" id="err-round"></p><button type="submit" class="primary">Save round</button></form></section>';
+
+  const rs = data.rounds.slice().sort(byDateAsc);
+  h += '<section class="card"><h2>Trend</h2><select data-act="metric">' +
+    Object.keys(METRICS).map(k => '<option value="' + k + '"' + (k === roundMetric ? ' selected' : '') + '>' + METRICS[k] + '</option>').join('') + '</select>';
+  const pts = rs.map(r => ({ x: r.date.slice(5), y: roundMetricPoint(r, roundMetric) })).filter(q => q.y != null);
+  h += lineSvg(pts.slice(-12), { label: METRICS[roundMetric], suffix: roundMetric === 'fir' || roundMetric === 'gir' ? '%' : '' }) + '</section>';
+
+  h += '<section class="card"><h2>History</h2>';
+  if (!rs.length) h += '<p class="muted">No rounds yet.</p>';
+  rs.slice().reverse().forEach(r => {
+    h += '<div class="item"><div><strong>' + esc(r.date) + '</strong> ' + esc(r.course) + '<br><span class="muted">' + r.score + ' (' + r.holes + ' holes), ' +
+      r.putts + ' putts, ' + r.threePutts + ' 3-putts, FIR ' + r.fwHit + '/' + r.fwTotal + ', GIR ' + r.gir + ', pen ' + r.penalties +
+      (r.udAtt ? ', U&D ' + r.udMade + '/' + r.udAtt : '') + (r.notes ? '<br>' + esc(r.notes) : '') + '</span></div>' +
+      '<button class="danger" data-act="delround" data-id="' + esc(r.id) + '">Delete</button></div>';
+  });
+  return h + '</section>';
+}
+
+function practiceView() {
+  const p = prefill.session || {};
+  const drill = p.drillId ? drillById(p.drillId) : null;
+  const cat = drill ? drill.cat : (p.cat || 'putting');
+  let h = backupBanner() + '<section class="card"><h2>Log practice</h2><form data-form="session">' +
+    '<label>Date<input type="date" name="date" value="' + todayStr() + '" required></label>' +
+    '<label>Area<select name="cat" data-act="catchange">' + CATS.map(c => '<option value="' + c + '"' + (c === cat ? ' selected' : '') + '>' + LABEL[c] + '</option>').join('') + '</select></label>' +
+    '<label>Minutes<input type="number" name="minutes" inputmode="numeric" min="1" value="' + esc(p.minutes || 30) + '" required></label>' +
+    '<label>Drill (optional)<select name="drillId"><option value="">None, just practice time</option>' +
+    DRILLS.filter(d => d.cat === cat).map(d => '<option value="' + d.id + '"' + (drill && drill.id === d.id ? ' selected' : '') + '>' + esc(d.name) + ' (out of ' + d.attempts + ')</option>').join('') + '</select></label>' +
+    '<label>Result (count)<input type="number" name="made" inputmode="numeric" min="0" placeholder="Leave empty if no drill"></label>' +
+    '<label>Notes<textarea name="notes" rows="2" maxlength="400"></textarea></label>' +
+    '<p class="err" id="err-session"></p><button type="submit" class="primary">Save session</button></form></section>';
+
+  h += '<section class="card"><h2>Drills</h2>';
+  DRILLS.forEach(d => {
+    const hist = drillHistory(data.sessions, d.id), sm = drillSummary(hist);
+    h += '<div class="drill"><strong>' + esc(d.name) + '</strong> <span class="pill">' + esc(LABEL[d.cat]) + '</span><p>' + esc(d.how) + '</p>';
+    if (sm) {
+      h += '<p class="muted">Tries: ' + sm.n + '. Best: ' + Math.round(sm.best) + '%. Last: ' + Math.round(sm.last) + '%.' +
+        (sm.change != null ? ' Trend vs first three: ' + (sm.change >= 0 ? '+' : '') + Math.round(sm.change) + ' pts.' : '') + '</p>';
+      h += lineSvg(hist.slice(-12).map(x => ({ x: x.date.slice(5), y: x.pct })), { label: d.name, suffix: '%' });
+    } else h += '<p class="muted">No results yet. Your first result becomes your baseline.</p>';
+    h += '</div>';
+  });
+  h += '</section><section class="card"><h2>Recent sessions</h2>';
+  const ss = data.sessions.slice().sort(byDateDesc).slice(0, 20);
+  if (!ss.length) h += '<p class="muted">Nothing logged yet.</p>';
+  ss.forEach(s => {
+    const d = s.drillId ? drillById(s.drillId) : null;
+    h += '<div class="item"><div><strong>' + esc(s.date) + '</strong> ' + esc(LABEL[s.cat]) + ', ' + s.minutes + ' min<br><span class="muted">' +
+      (d ? esc(d.name) + ': ' + s.made + '/' + s.attempts : 'Practice time') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span></div>' +
+      '<button class="danger" data-act="delsession" data-id="' + esc(s.id) + '">Delete</button></div>';
+  });
+  return h + '</section>';
+}
+
+function clubsView() {
+  let h = backupBanner() + '<section class="card"><h2>Add a distance</h2><form data-form="shot"><div class="row">' +
+    '<label>Club<select name="club">' + data.settings.bag.map(c => '<option>' + esc(c) + '</option>').join('') + '</select></label>' +
+    '<label>Distance (yds)<input type="number" name="dist" inputmode="numeric" min="1" max="450" required></label></div>' +
+    '<p class="muted">Use a number you trust: carry from a rangefinder, range markers or a launch monitor. Averages use your last 10 entries for each club.</p>' +
+    '<p class="err" id="err-shot"></p><button type="submit" class="primary">Add</button></form></section>';
+  h += '<section class="card"><h2>Your distances</h2><table><thead><tr><th>Club</th><th>Avg</th><th>Median</th><th>Range</th><th>n</th></tr></thead><tbody>';
+  data.settings.bag.forEach(c => {
+    const s = clubStats(data.shots, c);
+    h += '<tr><td>' + esc(c) + '</td>' + (s.n ? '<td>' + Math.round(s.avg) + '</td><td>' + Math.round(s.med) + '</td><td>' + s.min + '-' + s.max + '</td><td>' + s.n + '</td>' : '<td colspan="4" class="muted">No data</td>') + '</tr>';
+  });
+  h += '</tbody></table></section><section class="card"><h2>Recent entries</h2>';
+  const sh = data.shots.slice(-15).reverse();
+  if (!sh.length) h += '<p class="muted">Nothing yet.</p>';
+  sh.forEach(s => { h += '<div class="item"><div>' + esc(s.club) + ': <strong>' + s.dist + '</strong> yds <span class="muted">' + esc(s.date) + '</span></div><button class="danger" data-act="delshot" data-id="' + esc(s.id) + '">Delete</button></div>'; });
+  return h + '</section>';
+}
+
+function settingsView() {
+  const g = data.settings.goals;
+  const f = (n, l, v) => '<label>' + l + '<input type="number" name="' + n + '" step="any" value="' + esc(v) + '"></label>';
+  return '<section class="card"><h2>Goals</h2><p class="muted">Starter goals for a 20-30 handicap. They drive the practice plan. Change them as you improve.</p><form data-form="goals">' +
+    f('putts', 'Putts per 18', g.putts) + f('threePutts', '3-putts per 18', g.threePutts) + f('penalties', 'Penalty strokes per 18', g.penalties) +
+    f('firPct', 'Fairways hit %', g.firPct) + f('girPct', 'Greens in regulation %', g.girPct) + f('scramblePct', 'Up-and-down %', g.scramblePct) +
+    '<label>Clubs in your bag (comma separated)<textarea name="bag" rows="3">' + esc(data.settings.bag.join(', ')) + '</textarea></label>' +
+    '<button type="submit" class="primary">Save settings</button></form></section>' +
+    '<section class="card"><h2>Backup</h2><p class="muted">Your data stays on this device. Export a backup often, especially before clearing Safari data or changing phones.</p>' +
+    '<button data-act="exportjson" class="primary">Export backup (JSON)</button> <button data-act="exportcsv">Export CSV files</button>' +
+    '<label class="file">Restore from backup (replaces current data)<input type="file" accept="application/json,.json" data-act="import"></label>' +
+    '<p class="muted">Last backup: ' + esc(data.lastBackup || 'never') + '</p></section>' +
+    '<section class="card"><h2>Danger zone</h2><button class="danger" data-act="wipe">Erase everything</button></section>';
+}
+
+function render() {
+  const views = { home: homeView, rounds: roundsView, practice: practiceView, clubs: clubsView, settings: settingsView };
+  $app.innerHTML = (notice ? '<div class="banner warn">' + esc(notice) + '</div>' : '') + (views[view] || homeView)();
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  notice = '';
+  window.scrollTo(0, 0);
+}
+
+/* ---------- actions ---------- */
+function download(name, text, type) {
+  const blob = new Blob([text], { type: type || 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function fieldVal(form, n) { return form.elements[n] ? form.elements[n].value : ''; }
+function showErr(id, msg) { const e = document.getElementById(id); if (e) e.textContent = msg; }
+
+function submitRound(form) {
+  const v = n => num(fieldVal(form, n));
+  const r = { id: uid(), date: fieldVal(form, 'date'), course: fieldVal(form, 'course').trim(), holes: v('holes') === 9 ? 9 : 18,
+    score: v('score'), par: v('par'), putts: v('putts'), threePutts: v('threePutts'), penalties: v('penalties'),
+    fwHit: v('fwHit'), fwTotal: v('fwTotal'), gir: v('gir'), udMade: v('udMade'), udAtt: v('udAtt'), notes: fieldVal(form, 'notes').trim() };
+  let err = '';
+  if (!r.date) err = 'Pick a date.';
+  else if (r.score < r.holes || r.score > r.holes * 12) err = 'Score looks off for ' + r.holes + ' holes.';
+  else if (r.putts < 0 || r.putts > r.holes * 5) err = 'Putts look off.';
+  else if (r.threePutts > r.holes || r.threePutts * 3 > r.putts + 0) err = '3-putts do not fit the putt total.';
+  else if (r.fwTotal > r.holes || r.fwHit > r.fwTotal) err = 'Fairways hit cannot exceed fairways possible, and possible cannot exceed holes.';
+  else if (r.gir > r.holes) err = 'Greens in regulation cannot exceed holes.';
+  else if (r.udMade > r.udAtt) err = 'Up-and-downs made cannot exceed tries.';
+  if (err) return showErr('err-round', err);
+  data.rounds.push(r); if (save()) { notice = 'Round saved.'; }
+  view = 'home'; render();
+}
+function submitSession(form) {
+  const cat = fieldVal(form, 'cat'), drillId = fieldVal(form, 'drillId'), d = drillId ? drillById(drillId) : null;
+  const minutes = num(fieldVal(form, 'minutes')), madeRaw = fieldVal(form, 'made');
+  let made = 0, attempts = 0, err = '';
+  if (d) {
+    if (madeRaw === '') err = 'Enter the result for this drill, or choose "None".';
+    made = num(madeRaw); attempts = d.attempts;
+    if (made < 0 || made > attempts) err = 'Result must be between 0 and ' + attempts + '.';
+  }
+  if (!err && (minutes < 1 || minutes > 600)) err = 'Minutes look off.';
+  if (err) return showErr('err-session', err);
+  data.sessions.push({ id: uid(), date: fieldVal(form, 'date'), cat, minutes, drillId: d ? d.id : '', made, attempts, notes: fieldVal(form, 'notes').trim() });
+  if (save()) notice = 'Session saved.';
+  prefill = {}; view = 'practice'; render();
+}
+function submitShot(form) {
+  const club = fieldVal(form, 'club'), dist = num(fieldVal(form, 'dist'));
+  if (!(dist >= 1 && dist <= 450)) return showErr('err-shot', 'Enter a distance between 1 and 450.');
+  data.shots.push({ id: uid(), date: todayStr(), club, dist });
+  if (save()) notice = club + ': ' + dist + ' yds added.';
+  render();
+}
+function submitGoals(form) {
+  const g = data.settings.goals;
+  ['putts', 'threePutts', 'penalties', 'firPct', 'girPct', 'scramblePct'].forEach(k => { const v = num(fieldVal(form, k), NaN); if (Number.isFinite(v) && v >= 0) g[k] = v; });
+  const bag = fieldVal(form, 'bag').split(',').map(s => s.trim()).filter(Boolean).slice(0, 30);
+  if (bag.length) data.settings.bag = bag;
+  if (save()) notice = 'Settings saved.';
+  render();
+}
+
+document.addEventListener('submit', e => {
+  const f = e.target.closest('form[data-form]'); if (!f) return;
+  e.preventDefault();
+  ({ round: submitRound, session: submitSession, shot: submitShot, goals: submitGoals }[f.dataset.form] || (() => {}))(f);
+});
+
+document.addEventListener('click', e => {
+  const nav = e.target.closest('nav button');
+  if (nav) { view = nav.dataset.view; prefill = {}; render(); return; }
+  const b = e.target.closest('[data-act]'); if (!b || b.tagName === 'SELECT' || b.tagName === 'INPUT') return;
+  const act = b.dataset.act;
+  if (act === 'goto') { view = b.dataset.view; render(); }
+  else if (act === 'logdrill') { prefill = { session: { drillId: b.dataset.drill } }; view = 'practice'; render(); }
+  else if (act === 'delround') { if (confirm('Delete this round?')) { data.rounds = data.rounds.filter(r => r.id !== b.dataset.id); save(); render(); } }
+  else if (act === 'delsession') { if (confirm('Delete this session?')) { data.sessions = data.sessions.filter(r => r.id !== b.dataset.id); save(); render(); } }
+  else if (act === 'delshot') { data.shots = data.shots.filter(r => r.id !== b.dataset.id); save(); render(); }
+  else if (act === 'exportjson') { data.lastBackup = todayStr(); save(); download('range-notes-backup-' + todayStr() + '.json', JSON.stringify(data, null, 2)); render(); }
+  else if (act === 'exportcsv') {
+    download('rounds.csv', toCSV(data.rounds, ['date', 'course', 'holes', 'score', 'par', 'putts', 'threePutts', 'penalties', 'fwHit', 'fwTotal', 'gir', 'udMade', 'udAtt', 'notes']), 'text/csv');
+    setTimeout(() => download('practice.csv', toCSV(data.sessions, ['date', 'cat', 'minutes', 'drillId', 'made', 'attempts', 'notes']), 'text/csv'), 400);
+    setTimeout(() => download('distances.csv', toCSV(data.shots, ['date', 'club', 'dist']), 'text/csv'), 800);
+  }
+  else if (act === 'wipe') { if (confirm('Erase all rounds, practice and distances on this device? Export a backup first.') && confirm('This cannot be undone. Erase everything?')) { data = defaults(); save(); view = 'home'; render(); } }
+});
+
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.dataset && t.dataset.act === 'metric') { roundMetric = t.value; render(); }
+  else if (t.dataset && t.dataset.act === 'catchange') {
+    const f = t.form; prefill = { session: { cat: t.value, minutes: fieldVal(f, 'minutes') } }; render();
+  }
+  else if (t.dataset && t.dataset.act === 'import' && t.files && t.files[0]) {
+    const file = t.files[0], rd = new FileReader();
+    rd.onload = () => {
+      try {
+        const parsed = JSON.parse(rd.result);
+        if (!parsed || typeof parsed !== 'object' || !('rounds' in parsed || 'sessions' in parsed || 'shots' in parsed)) throw new Error('shape');
+        if (confirm('Replace everything on this device with this backup?')) { data = sanitize(parsed); save(); notice = 'Backup restored.'; view = 'home'; render(); }
+      } catch (err) { notice = 'That file is not a valid backup.'; render(); }
+    };
+    rd.readAsText(file);
+  }
+});
+
+/* ---------- boot ---------- */
+load();
+render();
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+})(typeof window !== 'undefined' ? window : globalThis);

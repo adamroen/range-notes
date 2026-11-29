@@ -1,0 +1,15 @@
+{
+  "name": "Range Notes",
+  "short_name": "Range Notes",
+  "description": "A personal golf training log: rounds, scored drills, club distances and a practice plan.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#1f6f43",
+  "theme_color": "#1f6f43",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
