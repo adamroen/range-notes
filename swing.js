@@ -56,6 +56,9 @@ const head = f => pt(f, L.nose);
 
 // Value at time index i, averaged over i±k to damp single-frame jitter.
 function around(s, i, k) { const v = []; for (let j = Math.max(0, i - k); j <= Math.min(s.length - 1, i + k); j++) if (s[j] != null) v.push(s[j]); return mean(v); }
+// Average over i-k..i only. Used at impact: the body changes fast right after it (hips open), and
+// averaging across that made a real swing read 12 degrees of "standing up" that was mostly rotation.
+function before(s, i, k) { const v = []; for (let j = Math.max(0, i - k); j <= i; j++) if (s[j] != null) v.push(s[j]); return mean(v); }
 function visAround(frames, i, ids, k) { const v = []; for (let j = Math.max(0, i - k); j <= Math.min(frames.length - 1, i + k); j++) ids.forEach(id => v.push(vis(frames[j], id))); return mean(v) || 0; }
 
 /* ---------- phases ---------- */
@@ -105,11 +108,34 @@ function detectPhases(frames) {
   return out;
 }
 
-// Face-on shows the full shoulder width; down-the-line shows the shoulders nearly overlapping.
+// Face-on: full shoulder width, hands hanging in line with the body.
+// Down-the-line: shoulders nearly overlapping, hands well out in front of the hips.
+// A camera somewhere in between gets decided by the hands; if both cues are unclear, null (ask).
 function detectAngle(frame) {
   if (!frame || !frame.lm) return null;
-  const w = dist(pt(frame, L.lSh), pt(frame, L.rSh)) / dist(shoulders(frame), hips(frame));
-  return w > 0.6 ? 'face' : w < 0.4 ? 'dtl' : null;
+  const torso = dist(shoulders(frame), hips(frame));
+  const w = dist(pt(frame, L.lSh), pt(frame, L.rSh)) / torso;
+  const off = Math.abs(hands(frame)[0] - hips(frame)[0]) / torso;
+  if (w > 0.6 && off < 0.3) return 'face';
+  if (w < 0.4) return 'dtl';
+  if (w < 0.6 && off > 0.35) return 'dtl';
+  if (w > 0.5 && off < 0.2) return 'face';
+  return null;
+}
+
+// Phones often record 30 fps; sampling at 60 per second then gives every frame twice. Drop repeats
+// (the pose model gives identical output for an identical picture) and report the real frame rate.
+const same = (a, b) => a.lm && b.lm && a.lm.every((p, i) => p[0] === b.lm[i][0] && p[1] === b.lm[i][1]);
+function dedupe(frames) { return frames.filter((f, i) => i === 0 || !same(f, frames[i - 1])); }
+// Typical run of identical results x sampling step = real frame time. The median ignores stretches
+// where the body is perfectly still (which also repeat).
+function estimateFps(frames) {
+  if (frames.length < 3) return null;
+  const runs = []; let run = 1;
+  for (let i = 1; i < frames.length; i++) { if (same(frames[i], frames[i - 1])) run++; else { runs.push(run); run = 1; } }
+  runs.push(run);
+  const step = (frames[frames.length - 1].t - frames[0].t) / (frames.length - 1); // sample times are rounded to ms
+  return step > 0 ? Math.round(1 / (step * median(runs))) : null;
 }
 
 function angleAt(a, b, c) { // angle ABC in degrees, works for 2D or 3D points
@@ -138,22 +164,28 @@ function analyze(frames, opts) {
 
   if (!res.metrics.tempo && need('tempo', [L.lWr, L.rWr], [A, T, I])) {
     const back = ph.t.top - ph.t.address, down = ph.t.impact - ph.t.top;
-    res.metrics.tempo = { ok: true, backswing: r(back, 3), downswing: r(down, 3), ratio: r(back / down, 2) };
+    // each phase boundary is only known to about one frame; carry that into the ratio
+    const e = 1 / (opts.fps || 60), ratio = back / down;
+    res.metrics.tempo = { ok: true, backswing: r(back, 3), downswing: r(down, 3), ratio: r(ratio, 2), ratioPm: r(ratio * Math.hypot(e / back, e / down), 1), fps: opts.fps || null };
   }
   if (!res.metrics.head && need('head', [L.nose], [A, T, I])) {
     const x = series(frames, f => head(f)[0], 2), y = series(frames, f => head(f)[1], 2);
+    const x0 = series(frames, f => head(f)[0], 0), y0 = series(frames, f => head(f)[1], 0);
     // + = toward the target (face-on) or toward the ball (down-the-line); vertical + = moved down
-    res.metrics.head = { ok: true, sideTop: pct(sign * (around(x, T, 2) - around(x, A, 2))), sideImpact: pct(sign * (around(x, I, 2) - around(x, A, 2))), downImpact: pct(around(y, I, 2) - around(y, A, 2)) };
+    res.metrics.head = { ok: true, sideTop: pct(sign * (around(x, T, 2) - around(x, A, 2))), sideImpact: pct(sign * (before(x0, I, 2) - around(x, A, 2))), downImpact: pct(before(y0, I, 2) - around(y, A, 2)) };
   }
   if (!res.metrics.hips && need('hips', [L.lHip, L.rHip], [A, T, I])) {
-    const x = series(frames, f => hips(f)[0], 2);
-    res.metrics.hips = { ok: true, top: pct(sign * (around(x, T, 2) - around(x, A, 2))), impact: pct(sign * (around(x, I, 2) - around(x, A, 2))) };
+    const x = series(frames, f => hips(f)[0], 2), x0 = series(frames, f => hips(f)[0], 0);
+    res.metrics.hips = { ok: true, top: pct(sign * (around(x, T, 2) - around(x, A, 2))), impact: pct(sign * (before(x0, I, 2) - around(x, A, 2))) };
   }
   if (!res.metrics.spine && need('spine', [L.lSh, L.rSh, L.lHip, L.rHip], [A, T, I])) {
     // forward tilt of the hip->shoulder line from vertical, in the image. Bigger = more bent over.
-    const tilt = series(frames, f => { const s = shoulders(f), h = hips(f); return Math.atan2(Math.abs(s[0] - h[0]), h[1] - s[1]) * 180 / Math.PI; }, 2);
-    const a = around(tilt, A, 2), tp = around(tilt, T, 2), im = around(tilt, I, 2);
-    res.metrics.spine = { ok: true, address: r(a, 1), top: r(tp, 1), impact: r(im, 1), changeImpact: r(im - a, 1) };
+    const fn = f => { const s = shoulders(f), h = hips(f); return Math.atan2(Math.abs(s[0] - h[0]), h[1] - s[1]) * 180 / Math.PI; };
+    const tilt = series(frames, fn, 2), t0 = series(frames, fn, 0);
+    const a = around(tilt, A, 2), tp = around(tilt, T, 2), im = before(t0, I, 2);
+    // If the angle swings a lot within a couple of frames of impact, the exact impact frame matters too much.
+    const jump = Math.abs((t0[Math.min(t0.length - 1, I + 2)] || 0) - (t0[Math.max(0, I - 2)] || 0));
+    res.metrics.spine = { ok: true, address: r(a, 1), top: r(tp, 1), impact: r(im, 1), changeImpact: r(im - a, 1), unstable: jump > 8 };
   }
   if (!res.metrics.leadArm) {
     const s = opts.hand === 'L' ? [L.rSh, L.rEl, L.rWr] : [L.lSh, L.lEl, L.lWr];
@@ -219,7 +251,7 @@ function sanitizeSwings(list) {
   }));
 }
 
-const api = { L, ACT, METRICS, FLAT_LABEL, TORSO_IN, series, detectPhases, detectAngle, angleAt, analyze, flat, diffRuns, baselineStats, compare, packPose, sanitizeSwings, mean, sd };
+const api = { L, ACT, METRICS, FLAT_LABEL, TORSO_IN, series, detectPhases, detectAngle, dedupe, estimateFps, angleAt, analyze, flat, diffRuns, baselineStats, compare, packPose, sanitizeSwings, mean, sd };
 root.RNSwing = api;
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -660,6 +660,8 @@ function submitImport(f) {
 // stick-figure poses are saved. Nothing about club face, path or contact: landmarks can't see those.
 let sw = null; // { status, progress, club, angleChoice, twice, frames, W, H, result, result2, keyImgs, angle, error, notes }
 let swShow = null; // id of a saved swing whose stick figures are open
+// Local testing only: lets a developer read the last analysis from the console. Not active on the live site.
+if (typeof location !== 'undefined' && /^(localhost|127.0.0.1)$/.test(location.hostname)) root.__rnSwing = () => sw;
 
 let poseLm = null;
 async function getPose(onStatus) {
@@ -780,7 +782,9 @@ async function startSwing(file) {
       const again = await sampleFrames(run.video, poseLm, run.frames[0].t, run.frames[run.frames.length - 1].t, 1 / 60, t => setStatus('Second run... ' + Math.round(100 * (t - run.frames[0].t) / (run.frames[run.frames.length - 1].t - run.frames[0].t)) + '%'));
       sw.frames2 = again.frames;
     }
-    sw.frames = run.frames; sw.W = run.W; sw.H = run.H; sw.secs = Math.round((performance.now() - t0) / 100) / 10;
+    sw.fps = RNS.estimateFps(run.frames);
+    if (sw.frames2) sw.frames2 = RNS.dedupe(sw.frames2);
+    sw.frames = RNS.dedupe(run.frames); sw.W = run.W; sw.H = run.H; sw.secs = Math.round((performance.now() - t0) / 100) / 10;
     const addrGuess = RNS.detectPhases(run.frames);
     sw.detected = addrGuess.ok ? RNS.detectAngle(run.frames[addrGuess.address]) : null;
     sw.angle = angleChoice === 'auto' ? sw.detected : angleChoice;
@@ -800,8 +804,8 @@ async function startSwing(file) {
 }
 function swAnalyze() {
   const hand = data.settings.hand === 'L' ? 'L' : 'R';
-  sw.result = RNS.analyze(sw.frames, { angle: sw.angle, hand });
-  sw.result2 = sw.frames2 ? RNS.analyze(sw.frames2, { angle: sw.angle, hand }) : null;
+  sw.result = RNS.analyze(sw.frames, { angle: sw.angle, hand, fps: sw.fps });
+  sw.result2 = sw.frames2 ? RNS.analyze(sw.frames2, { angle: sw.angle, hand, fps: sw.fps }) : null;
 }
 
 const fmtIn = pct => pct == null ? '-' : (Math.abs(pct * RNS.TORSO_IN / 100) < 0.05 ? '0' : (pct * RNS.TORSO_IN / 100).toFixed(1)) + ' in';
@@ -813,10 +817,12 @@ function metricLines(m, angle, hand) {
     const d = RNS.METRICS[k], x = m[k];
     let body;
     if (!x || !x.ok) body = '<span class="cant">Can\'t tell</span> <span class="muted">' + esc(x ? x.reason : '') + '</span>';
-    else if (k === 'tempo') body = 'Backswing ' + x.backswing.toFixed(2) + ' s, downswing ' + x.downswing.toFixed(2) + ' s. Ratio <strong>' + x.ratio.toFixed(1) + ' : 1</strong>';
+    else if (k === 'tempo') body = 'Backswing ' + x.backswing.toFixed(2) + ' s, downswing ' + x.downswing.toFixed(2) + ' s. Ratio <strong>' + x.ratio.toFixed(1) + ' : 1</strong>' + (x.ratioPm != null ? ' <span class="muted">(± ' + x.ratioPm.toFixed(1) + ')</span>' : '') +
+      (x.fps && x.fps < 50 ? '<br><span class="cant">' + x.fps + ' fps video</span> <span class="muted">Timing is only known to 1/' + x.fps + ' s. Record at 60 fps for tempo.</span>' : '');
     else if (k === 'head') body = 'By the top: ' + dir(x.sideTop, side) + '. At impact: ' + dir(x.sideImpact, side) + ', ' + (Math.abs(x.downImpact) < 0.5 ? 'same height' : fmtIn(Math.abs(x.downImpact)) + (x.downImpact > 0 ? ' lower' : ' higher')) + '.';
     else if (k === 'hips') body = 'By the top: ' + dir(x.top, side) + '. At impact: ' + dir(x.impact, side) + '.';
-    else if (k === 'spine') body = 'Forward bend ' + x.address + '° at address, ' + x.top + '° at top, ' + x.impact + '° at impact: <strong>' + (x.changeImpact > 0 ? '+' : '') + x.changeImpact + '°</strong>' + (x.changeImpact < -3 ? ' (stood up)' : x.changeImpact > 3 ? ' (bent over more)' : '');
+    else if (k === 'spine') body = 'Forward bend ' + x.address + '° at address, ' + x.top + '° at top, ' + x.impact + '° into impact: <strong>' + (x.changeImpact > 0 ? '+' : '') + x.changeImpact + '°</strong>' + (x.changeImpact < -3 ? ' (stood up)' : x.changeImpact > 3 ? ' (bent over more)' : '') +
+      (x.unstable ? '<br><span class="muted">Changing fast right at impact, so this depends on the exact frame. Treat with care.</span>' : '');
     else if (k === 'leadArm') body = '<strong>' + x.bend + '°</strong> of bend' + (x.source === '2d' ? ' (2D only)' : ' (depth estimated, rough)');
     out.push('<div class="metric"><div class="mk">' + esc(d.label) + '</div><div>' + body + '</div><div class="muted small">' + esc(d.need) + '</div></div>');
   });
@@ -908,7 +914,7 @@ function saveSwing(baseline) {
   const m = JSON.parse(JSON.stringify(sw.result.metrics));
   data.swings.push({ id: uid(), date: todayStr(), club: sw.club, angle: sw.angle || null, hand: data.settings.hand === 'L' ? 'L' : 'R', baseline: !!baseline,
     notes: (document.getElementById('sw-notes') || {}).value || '', metrics: m,
-    poses: { address: pose(ph.address), top: pose(ph.top), impact: pose(ph.impact) }, aspect: Math.round(sw.W / sw.H * 1000) / 1000, samples: fr.length, fps: 60 });
+    poses: { address: pose(ph.address), top: pose(ph.top), impact: pose(ph.impact) }, aspect: Math.round(sw.W / sw.H * 1000) / 1000, samples: fr.length, fps: sw.fps });
   if (save()) notice = 'Swing saved' + (baseline ? ' as baseline' : '') + '. The video was not kept.';
   const keep = { club: sw.club, angleChoice: sw.angleChoice, twice: sw.twice };
   sw = Object.assign({ status: 'idle' }, keep); render();

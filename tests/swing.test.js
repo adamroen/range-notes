@@ -54,7 +54,7 @@ near(a.metrics.head.sideTop, -6.7, 1.5, 'head away at top');
 near(a.metrics.head.sideImpact, 0, 1.5, 'head back at impact');
 near(a.metrics.head.downImpact, 5, 1.5, 'head dip');
 near(a.metrics.hips.top, -10, 1.5, 'hip sway away');
-near(a.metrics.hips.impact, 15, 2.5, 'hip slide toward target (smoothing lags a little)');
+near(a.metrics.hips.impact, 13.5, 2, 'hip slide toward target (measured over the frames leading into impact)');
 near(a.metrics.leadArm.bend, 20, 1, 'lead arm');
 assert.strictEqual(a.metrics.spine.ok, false); assert.ok(/down-the-line/.test(a.metrics.spine.reason));
 
@@ -107,5 +107,24 @@ assert.strictEqual(S.baselineStats(swings, 'PW', 'face').n, 0);
 // storage
 assert.deepStrictEqual(S.packPose([[540, 960, 0.912]], 1080, 1920), [[0.5, 0.5, 0.91]]);
 assert.strictEqual(S.sanitizeSwings([{ date: '2026-11-29', metrics: {} }, { nope: 1 }, { date: 'x' }]).length, 1);
+
+// 30 fps video sampled at 60/s: every frame twice. Detect it, drop repeats, widen the tempo error.
+const f30 = makeSwing({}).map((fr, i, all) => i % 2 ? Object.assign({}, all[i - 1], { t: fr.t }) : fr);
+assert.strictEqual(S.estimateFps(f30), 30);
+assert.strictEqual(S.estimateFps(makeSwing({})), 60);
+const d30 = S.dedupe(f30);
+assert.ok(d30.length <= Math.ceil(f30.length / 2)); // repeats gone (perfectly still stretches collapse too)
+const t30 = S.analyze(d30, { angle: 'face', fps: 30 }).metrics.tempo, t60 = S.analyze(makeSwing({}), { angle: 'face', fps: 60 }).metrics.tempo;
+near(t30.ratio, 3.0, 0.5, '30 fps ratio');
+assert.ok(t30.ratioPm > t60.ratioPm, 'coarser video, bigger error');
+
+// camera angle in between (shoulders partly open): hands well in front of the hips -> down-the-line
+const mid = makeSwing({ view: 'dtl' })[0];
+const midFrame = { t: 0, lm: mid.lm.map(p => p.slice()) };
+midFrame.lm[11][0] += 50; midFrame.lm[12][0] -= 50; // shoulder width 130 px of 300 torso: 0.43
+midFrame.lm[15][0] += 160; midFrame.lm[16][0] += 160; // hands out in front
+assert.strictEqual(S.detectAngle(midFrame), 'dtl');
+midFrame.lm[15][0] -= 160; midFrame.lm[16][0] -= 160;
+assert.strictEqual(S.detectAngle(midFrame), null, 'unclear -> ask');
 
 console.log('swing tests passed');

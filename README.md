@@ -26,10 +26,10 @@ Swing tab -> pick a video. MediaPipe Pose (`vendor/mediapipe/`, ~24 MB, download
 - Distances are in % of shoulder-to-hip length; inches shown assume a 19-inch torso, for comparing your own swings only.
 - Baselines: mark good swings per club and camera angle. New swings show Usual / Different / Too noisy against them. "Too noisy" = your baseline swings vary more than a change worth acting on.
 - Repeatability: "Run twice" analyzes the same video again and shows the differences (CPU, image mode, fixed 1/60 s steps, so they should be zero).
-- Tested only on synthetic stick-figure motion and a no-person video so far. Real-swing accuracy is unknown until tested.
+- Real-swing check (one 30 fps down-the-line 5-wood clip): same video twice gave identical numbers; skeleton tracked well. 30 fps limits tempo to about ±0.5 on the ratio. Similar-swing spread still untested.
 
 ## Updates
-`sw.js` caches the app for offline use at the range. When any app file changes, bump `CACHE` in `sw.js` (e.g. `range-notes-v7`). Change a `VENDOR` cache name only when that `vendor/` library changes. The app loads from the network first (3 s timeout), so a reopen picks up new versions.
+`sw.js` caches the app for offline use at the range. When any app file changes, bump `CACHE` in `sw.js` (e.g. `range-notes-v8`). Change a `VENDOR` cache name only when that `vendor/` library changes. The app loads from the network first (3 s timeout), so a reopen picks up new versions.
 
 ## Data compatibility
 Saved data and backups use the `rangenotes.v1` format. `sanitize()` must keep accepting every older backup; top-level sections it doesn't know are kept, so an older cached copy of the app never drops newer data.
