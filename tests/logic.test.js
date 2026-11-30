@@ -36,7 +36,11 @@ assert.strictEqual(plan.picks[0].cat, 'putting', 'putting should lead when putti
 data.rounds = [round({ putts: 32, threePutts: 0, penalties: 9, fwHit: 2, fwTotal: 14, gir: 8, udMade: 8, udAtt: 10 })];
 plan = RN.buildPlan(data, new Date(2026, 10, 27), 45);
 assert.strictEqual(plan.picks[0].cat, 'driving', 'driving should lead when penalties and fairways are bad');
-assert.ok(plan.picks[0].why.some(w => /Penalty/.test(w)));
+assert.ok(plan.picks[0].why.some(w => /Penalties/.test(w)));
+// Only goals that are missed are listed as reasons: GIR 8/18 = 44% beats the 15% goal, so it must not appear.
+assert.ok(!plan.rows.some(r => r.why.some(w => /Greens in regulation/.test(w))), 'a goal that is met is not a reason');
+// An area picked for lack of practice says so.
+assert.ok(plan.rows.find(r => r.cat === 'wedges').why.some(w => /No wedges practice in the last 2 weeks/.test(w)));
 
 // neglect: lots of recent putting practice pushes putting down
 data.rounds = [round({ putts: 40, threePutts: 3 })];

@@ -111,24 +111,15 @@ function categoryGaps(sum, goals) {
   if (!sum) return { gap, why };
   const up = (a, t, scale) => Math.max(0, (a - t) / scale);
   const down = (a, t) => t > 0 ? Math.max(0, (t - a) / t) : 0;
-  gap.putting += up(sum.putts18, goals.putts, 6);
-  gap.putting += up(sum.three18, goals.threePutts, 3);
-  why.putting.push('Putts per 18: ' + r1(sum.putts18) + ' (goal ' + goals.putts + ')');
-  why.putting.push('3-putts per 18: ' + r1(sum.three18) + ' (goal ' + goals.threePutts + ')');
-  gap.driving += up(sum.pen18, goals.penalties, 3);
-  why.driving.push('Penalty strokes per 18: ' + r1(sum.pen18) + ' (goal ' + goals.penalties + ')');
-  if (sum.firPct != null) {
-    gap.driving += down(sum.firPct, goals.firPct);
-    why.driving.push('Fairways hit: ' + Math.round(sum.firPct) + '% (goal ' + goals.firPct + '%)');
-  }
-  const gg = down(sum.girPct, goals.girPct);
-  gap.irons += gg * 0.5; gap.wedges += gg * 0.5;
-  const girLine = 'Greens in regulation: ' + Math.round(sum.girPct) + '% (goal ' + goals.girPct + '%)';
-  why.irons.push(girLine); why.wedges.push(girLine);
-  if (sum.scramblePct != null) {
-    gap.chipping += down(sum.scramblePct, goals.scramblePct);
-    why.chipping.push('Up-and-downs: ' + Math.round(sum.scramblePct) + '% (goal ' + goals.scramblePct + '%)');
-  }
+  // Only stats that miss their goal become reasons. Listing one you beat (e.g. GIR 33%, goal 15%) reads as a fault.
+  const miss = (cat, g, line) => { if (g > 0) why[cat].push(line); return g; };
+  gap.putting += miss('putting', up(sum.putts18, goals.putts, 6), 'Putts per 18: ' + r1(sum.putts18) + ', goal ' + goals.putts);
+  gap.putting += miss('putting', up(sum.three18, goals.threePutts, 3), '3-putts per 18: ' + r1(sum.three18) + ', goal ' + goals.threePutts);
+  gap.driving += miss('driving', up(sum.pen18, goals.penalties, 3), 'Penalties per 18: ' + r1(sum.pen18) + ', goal ' + goals.penalties);
+  if (sum.firPct != null) gap.driving += miss('driving', down(sum.firPct, goals.firPct), 'Fairways ' + Math.round(sum.firPct) + '%, goal ' + goals.firPct + '%');
+  const gg = down(sum.girPct, goals.girPct), girLine = 'Greens in regulation ' + Math.round(sum.girPct) + '%, goal ' + goals.girPct + '%';
+  gap.irons += miss('irons', gg * 0.5, girLine); gap.wedges += miss('wedges', gg * 0.5, girLine);
+  if (sum.scramblePct != null) gap.chipping += miss('chipping', down(sum.scramblePct, goals.scramblePct), 'Up-and-downs ' + Math.round(sum.scramblePct) + '%, goal ' + goals.scramblePct + '%');
   return { gap, why };
 }
 
@@ -151,7 +142,9 @@ function buildPlan(data, now, minutes) {
   const rows = CATS.map(c => {
     const actual = total ? mins[c] / total : 0;
     const lack = Math.max(0, SHARE[c] - actual);
-    return { cat: c, gap: gap[c], lack, score: gap[c] + 2 * lack, why: why[c], minutes14: mins[c] };
+    // Too little time on an area is a reason of its own: say so instead of leaving only stat lines.
+    const time = lack > 0 ? [mins[c] ? 'Only ' + mins[c] + ' min in the last 2 weeks' : 'No ' + LABEL[c].toLowerCase() + ' practice in the last 2 weeks'] : [];
+    return { cat: c, gap: gap[c], lack, score: gap[c] + 2 * lack, why: why[c].concat(time), minutes14: mins[c] };
   }).sort((a, b) => b.score - a.score);
   const first = Math.round(minutes * 0.6 / 5) * 5, second = minutes - first;
   const picks = rows.slice(0, 2).map((r, i) => ({
@@ -271,46 +264,47 @@ function save() {
 /* ---------- views ---------- */
 const $app = document.getElementById('app');
 
-function backupBanner() {
-  if (!data.rounds.length && !data.sessions.length && !data.shots.length) return '';
+// Backup state lives in the menu, not on every screen. `due` puts a yellow dot on the menu button.
+function backupInfo() {
+  const hasData = data.rounds.length || data.sessions.length || data.shots.length || data.imports.length || data.swings.length;
   const last = data.lastBackup ? parseDay(data.lastBackup) : null;
-  const days = last ? Math.floor((new Date() - last) / 86400000) : null;
-  if (days != null && days < 14) return '';
-  return '<div class="banner">Your data lives only on this phone. ' + (days == null ? 'You have never made a backup.' : 'Last backup ' + days + ' days ago.') +
-    ' <button data-act="goto" data-view="settings">Back up now</button></div>';
+  const days = last ? Math.max(0, Math.floor((new Date() - last) / 86400000)) : null;
+  return { hasData, days, due: !!hasData && (days == null || days >= 14) };
+}
+function backupBox() {
+  const b = backupInfo();
+  if (b.due) return '<div class="backup due"><b>' + (b.days == null ? 'No backup yet' : 'Last backup ' + b.days + ' days ago') + '</b>' +
+    '<p>Your data only lives on this phone.</p><button class="primary" data-act="exportjson">Back up now</button></div>';
+  return '<div class="backup"><p>' + (!b.hasData ? 'Nothing to back up yet.' : 'Last backup ' + (b.days === 0 ? 'today' : b.days === 1 ? 'yesterday' : b.days + ' days ago') + '.') + '</p></div>';
 }
 
 function homeView() {
   const plan = buildPlan(data, new Date(), 45);
-  let h = backupBanner();
-  h += '<section class="card"><h2>Practice next (45 min)</h2>';
-  if (!plan.usedRounds) h += '<p class="muted">Log a few rounds and this plan will follow your numbers. Until then it uses a starter split that leans on putting and short game.</p>';
-  else h += '<p class="muted">Based on your last ' + plan.rounds + ' round' + (plan.rounds > 1 ? 's' : '') + ' and the last 14 days of practice. A simple rule-based guide, not a coach.</p>';
+  let h = '<section class="hero"><p class="k">Your next practice</p><p class="big">45<small>min</small></p><p class="why">' +
+    (plan.usedRounds ? 'From your last ' + plan.rounds + ' round' + (plan.rounds > 1 ? 's' : '') + ' and 2 weeks of practice.' : 'A starter plan. Log a few rounds and it will follow your numbers.') + '</p></section>';
   plan.picks.forEach(p => {
-    h += '<div class="pick"><h3>' + esc(LABEL[p.cat]) + ' <span class="pill">' + p.minutes + ' min</span></h3>';
-    if (p.why.length) h += '<ul class="why">' + p.why.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul>';
-    if (!p.drills.length) h += '<p>Hit balls with a target and note carry distances in the Clubs tab.</p>';
+    h += '<section class="card pick"><div class="pickhead"><h2>' + esc(LABEL[p.cat]) + '</h2><p class="mins">' + p.minutes + '<small>min</small></p></div>';
+    if (p.why.length) h += '<div class="reasons">' + p.why.map(w => '<span class="pill">' + esc(w) + '</span>').join('') + '</div>';
+    if (!p.drills.length) h += '<p>Hit balls at a target and add your carry distances in Clubs.</p>';
     p.drills.forEach(d => {
-      h += '<div class="drill"><strong>' + esc(d.name) + '</strong><p>' + esc(d.how) + '</p>' +
-        '<button data-act="logdrill" data-drill="' + d.id + '">Log result</button></div>';
+      h += '<div class="drill"><h3>' + esc(d.name) + '</h3><p>' + esc(d.how) + '</p><button data-act="logdrill" data-drill="' + d.id + '">Log result</button></div>';
     });
-    h += '</div>';
+    h += '</section>';
   });
-  h += '</section>';
 
   const wk = minutesByCat(data.sessions, 7, new Date(), data.imports);
   const totalWk = CATS.reduce((a, c) => a + wk[c], 0);
-  h += '<section class="card"><h2>Last 7 days</h2><p>' + totalWk + ' minutes of practice' + (totalWk ? ': ' + CATS.filter(c => wk[c]).map(c => LABEL[c] + ' ' + wk[c]).join(', ') : '') + '.</p></section>';
+  h += '<section class="card"><h2>Last 7 days</h2><p>' + (totalWk ? totalWk + ' minutes: ' + CATS.filter(c => wk[c]).map(c => LABEL[c] + ' ' + wk[c]).join(', ') + '.' : 'No practice logged this week.') + '</p></section>';
 
   const rs = data.rounds.slice().sort(byDateAsc);
   if (rs.length) {
     const s = summarize(rs.slice(-5));
-    h += '<section class="card"><h2>Recent rounds (last ' + Math.min(5, rs.length) + ')</h2><div class="grid3">' +
-      stat('Avg score (18)', r1(s.score18)) + stat('Putts (18)', r1(s.putts18)) + stat('3-putts (18)', r1(s.three18)) +
-      stat('Fairways', s.firPct == null ? '-' : Math.round(s.firPct) + '%') + stat('GIR', Math.round(s.girPct) + '%') +
+    h += '<section class="card"><h2>Last ' + Math.min(5, rs.length) + ' round' + (rs.length > 1 ? 's' : '') + '</h2><div class="grid3">' +
+      stat('Score per 18', r1(s.score18)) + stat('Putts per 18', r1(s.putts18)) + stat('3-putts', r1(s.three18)) +
+      stat('Fairways', s.firPct == null ? '-' : Math.round(s.firPct) + '%') + stat('Greens', Math.round(s.girPct) + '%') +
       stat('Up-and-down', s.scramblePct == null ? '-' : Math.round(s.scramblePct) + '%') + '</div></section>';
   }
-  return h;
+  return h + '<p class="muted small">A simple rule-based guide from your own numbers, not a coach.</p>';
 }
 const stat = (k, v) => '<div class="stat"><div class="v">' + esc(v) + '</div><div class="k">' + esc(k) + '</div></div>';
 
@@ -335,7 +329,7 @@ function roundChart() {
 
 function roundsView() {
   const p = prefill.round || {};
-  let h = backupBanner() + '<section class="card"><h2>Log a round</h2><form data-form="round">' +
+  const form = '<section class="card"><div class="formhead"><h2>Log a round</h2><button class="quiet" data-act="closeform">Cancel</button></div><form data-form="round">' +
     '<label>Date<input type="date" name="date" value="' + esc(p.date || todayStr()) + '" required></label>' +
     '<label>Course<input type="text" name="course" maxlength="60" placeholder="Course name"></label>' +
     '<div class="row"><label>Holes<select name="holes"><option>18</option><option>9</option></select></label>' +
@@ -351,6 +345,7 @@ function roundsView() {
     '<label>Up-and-down tries<input type="number" name="udAtt" inputmode="numeric" min="0" value="0"></label></div>' +
     '<label>Notes<textarea name="notes" rows="2" maxlength="400"></textarea></label>' +
     '<p class="err" id="err-round"></p><button type="submit" class="primary">Save round</button></form></section>';
+  let h = formOpen === 'round' ? form : '<div class="actions"><button class="primary" data-act="openform" data-which="round">Log a round</button></div>';
 
   const rs = data.rounds.slice().sort(byDateAsc);
   h += '<section class="card"><h2>Trend</h2><select data-act="metric">' +
@@ -358,7 +353,7 @@ function roundsView() {
   h += '<div id="round-chart">' + roundChart() + '</div></section>';
 
   h += '<section class="card"><h2>History</h2>';
-  if (!rs.length) h += '<p class="muted">No rounds yet.</p>';
+  if (!rs.length) h += '<p class="muted">No rounds yet. Log one after you play and the plan will start following your numbers.</p>';
   rs.slice().reverse().forEach(r => {
     h += '<div class="item"><div><strong>' + esc(r.date) + '</strong> ' + esc(r.course) + '<br><span class="muted">' + r.score + ' (' + r.holes + ' holes), ' +
       r.putts + ' putts, ' + r.threePutts + ' 3-putts, FIR ' + r.fwHit + '/' + r.fwTotal + ', GIR ' + r.gir + ', pen ' + r.penalties +
@@ -377,18 +372,39 @@ function practiceView() {
   const p = prefill.session || {};
   const drill = p.drillId ? drillById(p.drillId) : null;
   const cat = drill ? drill.cat : (p.cat || 'putting');
-  let h = backupBanner() + '<section class="card"><h2>Import a range session</h2>' +
-    '<p class="muted">Pick screenshots of the per-club summary screen (club, shots, average yards). Include both the Flat Carry and Total Distance views if you want both. They are read on this phone and not kept.</p>' +
-    '<label class="file">Choose screenshots<input type="file" accept="image/*" multiple data-act="shots"></label>' +
-    '<button data-act="manualimport">Enter a range session by hand</button></section>' +
-    '<section class="card"><h2>Log practice</h2><form data-form="session">' +
-    '<label>Date<input type="date" name="date" value="' + todayStr() + '" required></label>' +
-    '<label>Area<select name="cat" data-act="catchange">' + CATS.map(c => '<option value="' + c + '"' + (c === cat ? ' selected' : '') + '>' + LABEL[c] + '</option>').join('') + '</select></label>' +
-    '<label>Minutes<input type="number" name="minutes" inputmode="numeric" min="1" value="' + esc(p.minutes || 30) + '" required></label>' +
-    '<label>Drill (optional)<select name="drillId">' + drillOptions(cat, drill) + '</select></label>' +
-    '<label>Result (count)<input type="number" name="made" inputmode="numeric" min="0" placeholder="Leave empty if no drill"></label>' +
-    '<label>Notes<textarea name="notes" rows="2" maxlength="400"></textarea></label>' +
-    '<p class="err" id="err-session"></p><button type="submit" class="primary">Save session</button></form></section>';
+  let h = '';
+  if (formOpen === 'session') {
+    h += '<section class="card"><div class="formhead"><h2>' + (drill ? esc(drill.name) : 'Log practice') + '</h2><button class="quiet" data-act="closeform">Cancel</button></div><form data-form="session">' +
+      '<label>Date<input type="date" name="date" value="' + todayStr() + '" required></label>' +
+      '<label>Area<select name="cat" data-act="catchange">' + CATS.map(c => '<option value="' + c + '"' + (c === cat ? ' selected' : '') + '>' + LABEL[c] + '</option>').join('') + '</select></label>' +
+      '<label>Minutes<input type="number" name="minutes" inputmode="numeric" min="1" value="' + esc(p.minutes || 30) + '" required></label>' +
+      '<label>Drill (optional)<select name="drillId">' + drillOptions(cat, drill) + '</select></label>' +
+      '<label>Result (count)<input type="number" name="made" inputmode="numeric" min="0" placeholder="Leave empty if no drill"></label>' +
+      '<label>Notes<textarea name="notes" rows="2" maxlength="400"></textarea></label>' +
+      '<p class="err" id="err-session"></p><button type="submit" class="primary wide">Save session</button></form></section>';
+  } else {
+    h += '<div class="actions"><label class="filebtn">Import range screenshots<input type="file" accept="image/*" multiple data-act="shots"></label>' +
+      '<button data-act="openform" data-which="session">Log practice or a drill</button>' +
+      '<button class="quiet" data-act="manualimport">Type in a range session by hand</button></div>' +
+      '<details class="card"><summary>Which screenshots work?</summary><p class="muted">The per-club summary screen: club, shots and average yards. Add both the Flat Carry and Total Distance views to get both numbers. Screenshots are read on this phone and not kept.</p></details>';
+  }
+  h += '<section class="card"><h2>Recent sessions</h2>';
+  const ss = data.sessions.map(s => ({ s, date: s.date })).concat(data.imports.map(i => ({ imp: i, date: i.date }))).sort(byDateDesc).slice(0, 20);
+  if (!ss.length) h += '<p class="muted">Nothing logged yet.</p>';
+  ss.forEach(({ s, imp }) => {
+    if (imp) {
+      const shots = imp.clubs.reduce((a, c) => a + c.shots, 0);
+      h += '<div class="item"><div><strong>' + esc(imp.date) + '</strong> Range session' + (imp.minutes ? ', ' + imp.minutes + ' min' : '') + '<br><span class="muted">' +
+        shots + ' shots, ' + imp.clubs.length + ' clubs: ' + esc(imp.clubs.map(c => c.club).join(', ')) + (imp.notes ? '<br>' + esc(imp.notes) : '') + '</span></div>' +
+        '<button class="danger small" data-act="delimport" data-id="' + esc(imp.id) + '">Delete</button></div>';
+      return;
+    }
+    const d = s.drillId ? drillById(s.drillId) : null;
+    h += '<div class="item"><div><strong>' + esc(s.date) + '</strong> ' + esc(LABEL[s.cat]) + ', ' + s.minutes + ' min<br><span class="muted">' +
+      (d ? esc(d.name) + ': ' + s.made + '/' + s.attempts : 'Practice time') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span></div>' +
+      '<button class="danger small" data-act="delsession" data-id="' + esc(s.id) + '">Delete</button></div>';
+  });
+  h += '</section>';
 
   h += '<section class="card"><h2>Drills</h2>';
   DRILLS.forEach(d => {
@@ -401,42 +417,30 @@ function practiceView() {
     } else h += '<p class="muted">No results yet. Your first result becomes your baseline.</p>';
     h += '</div>';
   });
-  h += '</section><section class="card"><h2>Recent sessions</h2>';
-  const ss = data.sessions.map(s => ({ s, date: s.date })).concat(data.imports.map(i => ({ imp: i, date: i.date }))).sort(byDateDesc).slice(0, 20);
-  if (!ss.length) h += '<p class="muted">Nothing logged yet.</p>';
-  ss.forEach(({ s, imp }) => {
-    if (imp) {
-      const shots = imp.clubs.reduce((a, c) => a + c.shots, 0);
-      h += '<div class="item"><div><strong>' + esc(imp.date) + '</strong> Range session' + (imp.minutes ? ', ' + imp.minutes + ' min' : '') + '<br><span class="muted">' +
-        shots + ' shots, ' + imp.clubs.length + ' clubs: ' + esc(imp.clubs.map(c => c.club).join(', ')) + (imp.notes ? '<br>' + esc(imp.notes) : '') + '</span></div>' +
-        '<button class="danger" data-act="delimport" data-id="' + esc(imp.id) + '">Delete</button></div>';
-      return;
-    }
-    const d = s.drillId ? drillById(s.drillId) : null;
-    h += '<div class="item"><div><strong>' + esc(s.date) + '</strong> ' + esc(LABEL[s.cat]) + ', ' + s.minutes + ' min<br><span class="muted">' +
-      (d ? esc(d.name) + ': ' + s.made + '/' + s.attempts : 'Practice time') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span></div>' +
-      '<button class="danger" data-act="delsession" data-id="' + esc(s.id) + '">Delete</button></div>';
-  });
   return h + '</section>';
 }
 
 function clubsView() {
-  let h = backupBanner() + '<section class="card"><h2>Add a distance</h2><form data-form="shot"><div class="row">' +
+  let h = '<div class="actions"><label class="filebtn">Import range screenshots<input type="file" accept="image/*" multiple data-act="shots"></label>' +
+    (formOpen === 'shot' ? '' : '<button data-act="openform" data-which="shot">Add a single distance</button>') + '</div>';
+  if (formOpen === 'shot') h += '<section class="card"><div class="formhead"><h2>Add a distance</h2><button class="quiet" data-act="closeform">Done</button></div><form data-form="shot"><div class="row">' +
     '<label>Club<select name="club">' + data.settings.bag.map(c => '<option>' + esc(c) + '</option>').join('') + '</select></label>' +
-    '<label>Distance (yds)<input type="number" name="dist" inputmode="numeric" min="1" max="450" required></label></div>' +
-    '<p class="muted">Use a number you trust: carry from a rangefinder, range markers or a launch monitor. Averages use your last 10 entries for each club.</p>' +
-    '<p class="err" id="err-shot"></p><button type="submit" class="primary">Add</button></form></section>';
+    '<label>Carry (yds)<input type="number" name="dist" inputmode="numeric" min="1" max="450" required></label></div>' +
+    '<p class="muted small">Use a number you trust: a rangefinder, range markers or a launch monitor. Averages use your last 10 for each club.</p>' +
+    '<p class="err" id="err-shot"></p><button type="submit" class="primary wide">Add</button></form></section>';
+  if (!data.imports.length && !data.shots.length) h += '<section class="card"><h2>No distances yet</h2><p class="muted">Import screenshots from a range session, or add carry distances one at a time.</p></section>';
   h += rangeCard();
-  h += '<section class="card"><h2>Your logged shots</h2><table><thead><tr><th>Club</th><th>Avg</th><th>Median</th><th>Range</th><th>n</th></tr></thead><tbody>';
-  data.settings.bag.forEach(c => {
-    const s = clubStats(data.shots, c);
-    h += '<tr><td>' + esc(c) + '</td>' + (s.n ? '<td>' + Math.round(s.avg) + '</td><td>' + Math.round(s.med) + '</td><td>' + s.min + '-' + s.max + '</td><td>' + s.n + '</td>' : '<td colspan="4" class="muted">No data</td>') + '</tr>';
-  });
-  h += '</tbody></table></section><section class="card"><h2>Recent entries</h2>';
-  const sh = data.shots.slice(-15).reverse();
-  if (!sh.length) h += '<p class="muted">Nothing yet.</p>';
-  sh.forEach(s => { h += '<div class="item"><div>' + esc(s.club) + ': <strong>' + s.dist + '</strong> yds <span class="muted">' + esc(s.date) + '</span></div><button class="danger" data-act="delshot" data-id="' + esc(s.id) + '">Delete</button></div>'; });
-  return h + '</section>';
+  if (data.shots.length) {
+    h += '<section class="card"><h2>Your single distances</h2><table><thead><tr><th>Club</th><th>Avg</th><th>Median</th><th>Range</th><th>n</th></tr></thead><tbody>';
+    data.settings.bag.forEach(c => {
+      const s = clubStats(data.shots, c);
+      if (s.n) h += '<tr><td>' + esc(c) + '</td><td>' + Math.round(s.avg) + '</td><td>' + Math.round(s.med) + '</td><td>' + s.min + '-' + s.max + '</td><td>' + s.n + '</td></tr>';
+    });
+    h += '</tbody></table><details><summary>Recent entries</summary>';
+    data.shots.slice(-15).reverse().forEach(s => { h += '<div class="item"><div>' + esc(s.club) + ': <strong>' + s.dist + '</strong> yds <span class="muted">' + esc(s.date) + '</span></div><button class="danger small" data-act="delshot" data-id="' + esc(s.id) + '">Delete</button></div>'; });
+    h += '</details></section>';
+  }
+  return h;
 }
 
 /* ---------- range sessions (imported per-club averages) ---------- */
@@ -450,19 +454,19 @@ function rangeCard() {
   if (!data.imports.length) return '';
   const clubs = rangeClubs();
   const rows = clubs.map(c => ({ club: c, carry: RNI.clubTrend(data.imports, c, 'carry'), total: RNI.clubTrend(data.imports, c, 'total') }));
-  let h = '<section class="card"><h2>Range sessions</h2><p class="muted">Session averages from your imports, shot-weighted over your last 3 sessions with that club. Kept apart from your logged single shots.</p>' +
-    '<table><thead><tr><th>Club</th><th>Carry</th><th>Total</th><th>Shots</th></tr></thead><tbody>';
+  let h = '<div class="sectionhead"><h2>Range distances</h2><span class="muted small">carry on the plate</span></div>';
   const recent = [];
   rows.forEach(r => {
     const t = r.carry || r.total, few = t && t.recentShots < 10;
+    const carry = r.carry ? Math.round(r.carry.recentAvg) : null, total = r.total ? Math.round(r.total.recentAvg) : null;
     recent.push({ club: r.club, carry: r.carry ? r.carry.recentAvg : null, total: r.total ? r.total.recentAvg : null });
-    h += '<tr><td>' + esc(r.club) + '</td><td>' + (r.carry ? Math.round(r.carry.recentAvg) : '-') + '</td><td>' + (r.total ? Math.round(r.total.recentAvg) : '-') + '</td>' +
-      '<td>' + (t ? t.recentShots : 0) + (few ? ' <span class="pill warnpill" title="Small sample">few</span>' : '') + '</td></tr>';
+    h += '<div class="clubrow"><div class="name">' + esc(r.club) + '<small>' + (t ? t.recentShots : 0) + ' shots' + (few ? ', few' : '') + '</small></div>' +
+      '<div class="tot">' + (total == null ? '-' : total) + '<small>total</small></div>' +
+      '<div class="plate' + (carry == null ? ' none' : '') + '" role="img" aria-label="' + esc(r.club) + ' carry ' + (carry == null ? 'unknown' : carry + ' yards') + '">' + (carry == null ? '-' : carry) + '</div></div>';
   });
-  h += '</tbody></table>';
+  h += '<section class="card"><p class="muted small">Shot-weighted averages of your last 3 sessions with each club.' + (rows.some(r => (r.carry || r.total).recentShots < 10) ? ' "few" means under 10 shots, so that average can move a lot.' : '') + '</p>';
   const gaps = RNI.gapping(recent, 'carry').concat(RNI.gapping(recent, 'total'));
   if (gaps.length) h += '<ul class="flags">' + gaps.map(g => '<li>' + esc(g) + '</li>').join('') + '</ul>';
-  if (rows.some(r => (r.carry || r.total).recentShots < 10)) h += '<p class="muted">"few" = under 10 shots across recent sessions. Those averages can move a lot.</p>';
   if (!rangeClub || !clubs.includes(rangeClub)) rangeClub = clubs[0];
   h += '<label>Trend for<select data-act="rangeclub">' + clubs.map(c => '<option' + (c === rangeClub ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
     '<div id="range-chart">' + rangeChart() + '</div></section>';
@@ -916,7 +920,7 @@ function swingView() {
   const hand = data.settings.hand === 'L' ? 'L' : 'R';
   if (!sw) sw = { status: 'idle', club: data.settings.bag.find(c => /7 ?iron/i.test(c)) || data.settings.bag[0], angleChoice: 'auto', twice: false };
   let h = '';
-  if (sw.status === 'working') return '<section class="card"><h2>Analyzing</h2><p id="sw-progress">' + esc(sw.progress) + '</p><p class="muted">The video stays on this phone and is not saved. Keep the app open.</p></section>';
+  if (sw.status === 'working') return '<section class="card"><h2>Analyzing your video</h2><p id="sw-progress">' + esc(sw.progress) + '</p><p class="muted">The video stays on this phone and is not saved. Keep the app open.</p></section>';
   if (sw.status === 'result') {
     const x = curSwing(), m = x.result.metrics, n = sw.swings.length;
     h += '<section class="card"><h2>' + (n > 1 ? n + ' swings found' : 'Swing results') + '</h2>' +
@@ -938,21 +942,30 @@ function swingView() {
       '<button data-act="swdiscard">' + (sw.swings.some(y => y.saved) ? 'Done' : 'Discard') + '</button></section>';
     return h;
   }
-  h += '<section class="card"><h2>Analyze a swing</h2>' + (sw.status === 'error' ? '<div class="banner warn">' + esc(sw.error) + '</div>' : '') +
+  h += (sw.status === 'error' ? '<div class="banner warn">' + esc(sw.error) + '</div>' : '') +
+    '<div class="pickvideo"><div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg></div>' +
+    '<h2>Choose a swing video</h2><p class="muted">Finds every swing in it. The video stays on this phone.</p>' +
+    '<input type="file" accept="video/*" data-act="swfile" aria-label="Choose a swing video"></div>' +
+    '<details class="setup"><summary>' + swChips() + '<span class="chg">Change</span></summary><section class="card">' +
     '<div class="row"><label>Club<select data-act="swclub">' + data.settings.bag.map(c => '<option' + (c === sw.club ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
     '<label>Camera<select data-act="swanglechoice"><option value="auto">Detect</option><option value="face"' + (sw.angleChoice === 'face' ? ' selected' : '') + '>Face-on</option><option value="dtl"' + (sw.angleChoice === 'dtl' ? ' selected' : '') + '>Down-the-line</option></select></label></div>' +
     '<label>Video speed<select data-act="swslow"><option value="auto">Detect slow motion</option><option value="1"' + (sw.slow === '1' ? ' selected' : '') + '>Normal speed</option><option value="2"' + (sw.slow === '2' ? ' selected' : '') + '>Slow-mo 2×</option><option value="4"' + (sw.slow === '4' ? ' selected' : '') + '>Slow-mo 4×</option><option value="8"' + (sw.slow === '8' ? ' selected' : '') + '>Slow-mo 8×</option></select></label>' +
-    '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run swing 1 twice to check repeatability (slower)</label>' +
-    '<label class="file">Choose a swing video<input type="file" accept="video/*" data-act="swfile"></label>' +
-    '<details><summary>How to film</summary><ul class="tips"><li>One video can hold many swings (up to 10 minutes). Each needs a second of standing still before it. Shorter videos are much quicker to analyze.</li>' +
+    '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run swing 1 twice to check repeatability (slower)</label></section></details>' +
+    '<details class="card"><summary>How to film</summary><ul class="tips"><li>One video can hold many swings (up to 10 minutes). Each needs a second of standing still before it. Shorter videos are quicker to analyze.</li>' +
     '<li>Lock the camera: no tracking or panning, or your movement and the camera\'s get mixed up.</li>' +
     '<li>Phone on a stand at hip height, level, 3-4 m away. Whole body in frame, club head too.</li>' +
     '<li>Face-on: in front of you, square to your chest. Down-the-line: behind your hands, looking down the target line.</li>' +
     '<li>60 fps or more. Slow motion works if the speed is set or detected correctly.</li>' +
     '<li>Good light and clothes that contrast with the background help the skeleton.</li>' +
-    '<li>' + (hand === 'L' ? 'Set to left-handed.' : 'Set to right-handed.') + ' Change in Settings.</li></ul></details></section>';
+    '<li>' + (hand === 'L' ? 'Set to left-handed.' : 'Set to right-handed.') + ' Change in Settings.</li></ul></details>';
   h += swingHistory();
   return h;
+}
+// The setup choices, shown as chips above the folded settings. Updated in place when a setting changes.
+function swChips() {
+  const cam = { auto: 'Camera: detect', face: 'Face-on', dtl: 'Down-the-line' }[sw.angleChoice || 'auto'];
+  const sp = !sw.slow || sw.slow === 'auto' ? 'Speed: auto' : sw.slow === '1' ? 'Normal speed' : 'Slow-mo ' + sw.slow + '×';
+  return '<span class="chips" id="sw-chips"><span class="chip">' + esc(sw.club) + '</span><span class="chip">' + cam + '</span><span class="chip">' + sp + '</span>' + (sw.twice ? '<span class="chip">Run twice</span>' : '') + '</span>';
 }
 function swingHistory() {
   const list = data.swings.slice().sort((a, b) => a.date < b.date ? 1 : -1);
@@ -973,7 +986,7 @@ function swingHistory() {
     const f = RNS.flat(s.metrics);
     const bits = Object.keys(f).slice(0, 4).map(k => RNS.FLAT_LABEL[k].replace(/ \(.*\)/, '') + ' ' + fmtFlat(k, f[k]));
     h += '<div class="item"><div><strong>' + esc(s.date) + '</strong> ' + esc(s.club) + ', ' + (s.angle === 'dtl' ? 'down-the-line' : s.angle === 'face' ? 'face-on' : 'angle unknown') + (s.baseline ? ' <span class="pill">baseline</span>' : '') +
-      '<br><span class="muted">' + esc(bits.join(' · ') || 'No measurements') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span>' +
+      '<br><span class="muted">' + esc(bits.join(', ') || 'No measurements') + (s.notes ? '<br>' + esc(s.notes) : '') + '</span>' +
       (swShow === s.id && s.poses ? '<div class="keys">' + ['address', 'top', 'impact'].map(n => '<figure><img src="' + stickImage(s.poses[n], s.aspect) + '" alt="' + n + ' pose"><figcaption>' + n + '</figcaption></figure>').join('') + '</div>' : '') +
       '</div><div class="btncol"><button data-act="swtoggle" data-id="' + esc(s.id) + '">' + (s.baseline ? 'Unmark' : 'Baseline') + '</button>' +
       (s.poses ? '<button data-act="swshow" data-id="' + esc(s.id) + '">' + (swShow === s.id ? 'Hide' : 'Poses') + '</button>' : '') +
@@ -1022,10 +1035,50 @@ function settingsView() {
     '<section class="card"><h2>Danger zone</h2><button class="danger" data-act="wipe">Erase everything</button></section>';
 }
 
+const TITLES = { home: 'Plan', practice: 'Practice', clubs: 'Clubs', swing: 'Swing', rounds: 'Rounds', settings: 'Settings', import: 'Range session' };
+const MENU = ['home', 'practice', 'clubs', 'swing', 'rounds'];
+const ICONS = {
+  home: '<path d="M6 21V4l12 4-12 4"/>',
+  practice: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
+  clubs: '<path d="M4 20h16M7 20V10M12 20V5M17 20v-7"/>',
+  swing: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/>',
+  rounds: '<path d="M6 3h9l3 3v15H6z"/><path d="M9 11h6M9 15h6"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/>'
+};
+let formOpen = null; // which add/log form is open: 'round', 'session', 'shot' or null
+// Builds the header and menu. Removes the old tab bar too, in case a stale cached index.html still has it.
+function buildShell() {
+  document.querySelectorAll('body > header, body > nav, #scrim').forEach(n => n.remove());
+  const item = k => '<button data-view="' + k + '"><svg viewBox="0 0 24 24" aria-hidden="true">' + ICONS[k] + '</svg><span>' + TITLES[k] + '</span><span class="meta" data-meta="' + k + '"></span></button>';
+  document.body.insertAdjacentHTML('afterbegin', '<header class="top"><button id="menu-btn" class="burger" aria-label="Open menu" aria-expanded="false" aria-controls="menu"><i></i><span class="dot" hidden></span></button><h1 id="title">Plan</h1></header>');
+  document.body.insertAdjacentHTML('beforeend', '<div id="scrim"></div><nav id="menu" aria-label="Sections"><p class="brand">Range Notes</p>' +
+    MENU.map(item).join('') + '<hr>' + item('settings') + '<div id="menu-backup"></div></nav>');
+  document.getElementById('menu').inert = true;
+}
+function setMenu(open) {
+  const m = document.getElementById('menu'), b = document.getElementById('menu-btn');
+  if (!m) return;
+  document.body.classList.toggle('menu-open', open);
+  m.inert = !open; b.setAttribute('aria-expanded', String(open)); b.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+  if (open) { const on = m.querySelector('button.on') || m.querySelector('button'); if (on) on.focus(); }
+}
+function updateShell() {
+  const t = document.getElementById('title'); if (!t) return;
+  t.textContent = TITLES[view] || 'Plan'; document.title = (TITLES[view] || 'Plan') + ' · Range Notes';
+  const cur = view === 'import' ? 'practice' : view;
+  document.querySelectorAll('#menu button[data-view]').forEach(b => { const on = b.dataset.view === cur; b.classList.toggle('on', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+  const wk = new Date(); wk.setDate(wk.getDate() - 7); const wks = todayStr(wk);
+  const nWeek = data.sessions.filter(x => x.date > wks).length + data.imports.filter(x => x.date > wks).length;
+  const lastRound = data.rounds.slice().sort(byDateDesc)[0];
+  const meta = { practice: nWeek ? nWeek + ' this week' : '', rounds: lastRound ? lastRound.score + ' last' : '', swing: data.swings.length ? data.swings.length + ' saved' : '' };
+  document.querySelectorAll('#menu [data-meta]').forEach(el => { el.textContent = meta[el.dataset.meta] || ''; });
+  document.getElementById('menu-backup').innerHTML = backupBox();
+  document.querySelector('#menu-btn .dot').hidden = !backupInfo().due;
+}
 function render() {
   const views = { home: homeView, rounds: roundsView, practice: practiceView, clubs: clubsView, settings: settingsView, import: importView, swing: swingView };
   $app.innerHTML = (notice ? '<div class="banner warn">' + esc(notice) + '</div>' : '') + (views[view] || homeView)();
-  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === (view === 'import' ? 'practice' : view)));
+  updateShell();
   notice = '';
   window.scrollTo(0, 0);
   const fi = document.querySelector('form[data-form=import]'); if (fi && imp) markMissing(fi);
@@ -1074,7 +1127,7 @@ function submitRound(form) {
   else if (r.udMade > r.udAtt) err = 'Up-and-downs made cannot exceed tries.';
   if (err) return showErr('err-round', err);
   data.rounds.push(r); if (save()) { notice = 'Round saved.'; }
-  view = 'home'; render();
+  formOpen = null; view = 'home'; render();
 }
 function submitSession(form) {
   const cat = fieldVal(form, 'cat'), drillId = fieldVal(form, 'drillId'), d = drillId ? drillById(drillId) : null;
@@ -1091,7 +1144,7 @@ function submitSession(form) {
   if (err) return showErr('err-session', err);
   data.sessions.push({ id: uid(), date: fieldVal(form, 'date'), cat, minutes, drillId: d ? d.id : '', made, attempts, notes: fieldVal(form, 'notes').trim() });
   if (save()) notice = 'Session saved.';
-  prefill = {}; view = 'practice'; render();
+  prefill = {}; formOpen = null; view = 'practice'; render();
 }
 function submitShot(form) {
   const club = fieldVal(form, 'club'), dist = num(fieldVal(form, 'dist'));
@@ -1127,22 +1180,27 @@ function openZoom(img) {
   if (cap) { const p = document.createElement('p'); p.textContent = cap.textContent + ' · tap to close'; z.appendChild(p); }
   document.body.appendChild(z);
 }
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeZoom(); });
+document.addEventListener('keydown', e => { if (e.key !== 'Escape') return; closeZoom(); if (document.body.classList.contains('menu-open')) { setMenu(false); const b = document.getElementById('menu-btn'); if (b) b.focus(); } });
 document.addEventListener('click', e => {
   if (e.target.closest('#zoom')) { closeZoom(); return; }
   const zimg = e.target.closest('.keys img');
   if (zimg) { openZoom(zimg); return; }
-  const nav = e.target.closest('nav button');
+  if (e.target.closest('#menu-btn')) { setMenu(!document.body.classList.contains('menu-open')); return; }
+  if (e.target.id === 'scrim') { setMenu(false); return; }
+  const nav = e.target.closest('#menu button[data-view]');
   if (nav) {
     if (view === 'import' && imp && imp.status === 'review' && !confirm('Leave without saving this range session?')) return;
     if (view === 'swing' && sw && sw.status === 'result' && nav.dataset.view !== 'swing' && !sw.swings.every(y => y.saved || !y.result.phases.ok) && !confirm('Leave without saving these results?')) return;
     if (sw && sw.status === 'result' && nav.dataset.view !== 'swing') sw = null;
-    view = nav.dataset.view; prefill = {}; imp = null; render(); return;
+    setMenu(false); view = nav.dataset.view; prefill = {}; imp = null; formOpen = null; render(); return;
   }
   const b = e.target.closest('[data-act]'); if (!b || b.tagName === 'SELECT' || b.tagName === 'INPUT') return;
   const act = b.dataset.act;
+  if (b.closest('#menu')) setMenu(false);
   if (act === 'goto') { view = b.dataset.view; render(); }
-  else if (act === 'logdrill') { prefill = { session: { drillId: b.dataset.drill } }; view = 'practice'; render(); }
+  else if (act === 'logdrill') { prefill = { session: { drillId: b.dataset.drill } }; formOpen = 'session'; view = 'practice'; render(); }
+  else if (act === 'openform') { formOpen = b.dataset.which; render(); const f = document.querySelector('main form input:not([type=date]), main form select'); if (f && formOpen !== 'session') f.focus(); }
+  else if (act === 'closeform') { formOpen = null; prefill = {}; render(); }
   else if (act === 'delround') { if (confirm('Delete this round?')) { data.rounds = data.rounds.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'delsession') { if (confirm('Delete this session?')) { data.sessions = data.sessions.filter(r => r.id !== b.dataset.id); save(); render(); } }
   else if (act === 'manualimport') { imp = { status: 'review', screens: [], date: todayStr(), shotsTotal: null, minutes: '', notes: '', rows: [] }; addBlankRows(); view = 'import'; render(); }
@@ -1189,10 +1247,11 @@ document.addEventListener('change', e => {
   else if (t.dataset && t.dataset.act === 'catchange') {
     const sel = t.form.elements.drillId; if (sel) sel.innerHTML = drillOptions(t.value, null);
   }
-  else if (t.dataset && t.dataset.act === 'swclub') sw.club = t.value;
-  else if (t.dataset && t.dataset.act === 'swanglechoice') sw.angleChoice = t.value;
-  else if (t.dataset && t.dataset.act === 'swtwice') sw.twice = t.checked;
-  else if (t.dataset && t.dataset.act === 'swslow') sw.slow = t.value;
+  else if (t.dataset && /^sw(club|anglechoice|twice|slow)$/.test(t.dataset.act || '')) {
+    const a = t.dataset.act;
+    if (a === 'swclub') sw.club = t.value; else if (a === 'swanglechoice') sw.angleChoice = t.value; else if (a === 'swtwice') sw.twice = t.checked; else sw.slow = t.value;
+    const c = document.getElementById('sw-chips'); if (c) c.outerHTML = swChips();
+  }
   else if (t.dataset && t.dataset.act === 'swfile' && t.files && t.files[0]) { const f = t.files[0]; t.value = ''; startSwing(f); }
   else if (t.dataset && t.dataset.act === 'swangle') { sw.angle = t.value || null; swAnalyze(); const y = window.scrollY; render(); window.scrollTo(0, y); }
   else if (t.dataset && t.dataset.act === 'rangeclub') { rangeClub = t.value; const c = document.getElementById('range-chart'); if (c) c.innerHTML = rangeChart(); }
@@ -1222,13 +1281,13 @@ document.addEventListener('input', e => {
   const f = e.target.form;
   if (f && f.dataset.form === 'import' && imp) { readImportForm(f); refreshChecks(f); }
 });
-// The fixed tab bar rides up above the iPhone keyboard and covers fields. Hide it while typing.
+// Marks the page while a field has focus (kept for styling hooks).
 const isField = el => el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName) && el.type !== 'file';
 document.addEventListener('focusin', e => { if (isField(e.target)) document.body.classList.add('typing'); });
 document.addEventListener('focusout', () => setTimeout(() => { if (!isField(document.activeElement)) document.body.classList.remove('typing'); }, 50));
 
 /* ---------- boot ---------- */
-function boot() { load(); render(); }
+function boot() { load(); buildShell(); render(); }
 // index.html loads these first; fetch any that a stale cached index.html left out.
 const missing = [['import.js', 'RNImport'], ['swing.js', 'RNSwing']].filter(m => !root[m[1]]);
 Promise.all(missing.map(m => new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = m[0]; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); })))

@@ -1,11 +1,12 @@
 // Bump CACHE whenever any app file changes, so phones drop the old copy.
 // vendor/tesseract/* (~7 MB) is not precached. It goes in its own cache the first time an import runs,
 // and survives app updates. Change VENDOR only when those files change.
-const CACHE = 'range-notes-v10';
+const CACHE = 'range-notes-v11';
 // One cache per vendored library; the name changes only when that library's files change.
 const VENDOR = { tesseract: 'rn-vendor-tesseract-5.1.1', mediapipe: 'rn-vendor-mediapipe-1.2.3' };
 const VENDOR_NAMES = Object.values(VENDOR);
-const FILES = ['./', 'index.html', 'import.js', 'swing.js', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const FILES = ['./', 'index.html', 'import.js', 'swing.js', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+  'fonts/barlow-400.woff2', 'fonts/barlow-500.woff2', 'fonts/barlow-600.woff2', 'fonts/barlow-semicondensed-600.woff2', 'fonts/barlow-semicondensed-700.woff2'];
 // At the range a weak signal can leave a request hanging. Give the network this long, then use the cache.
 const NET_TIMEOUT_MS = 3000;
 

@@ -20,7 +20,7 @@ Practice tab -> Import a range session -> choose screenshots of a range app's pe
 - Accuracy: on one real session (4 screenshots, both views), all 24 values plus date and shot total were read correctly. That is one session; more are needed before trusting a rate.
 
 ## Swing video
-Swing tab -> pick a video. MediaPipe Pose (`vendor/mediapipe/`, ~24 MB, downloaded once) finds 33 body landmarks per frame on the phone. The video is never uploaded or saved; only the numbers and three stick-figure poses are kept.
+Swing (in the ☰ menu) -> pick a video. MediaPipe Pose (`vendor/mediapipe/`, ~24 MB, downloaded once) finds 33 body landmarks per frame on the phone. The video is never uploaded or saved; only the numbers and three stick-figure poses are kept.
 - Measures only what body landmarks support: tempo (either angle), head movement (either), hip sway (face-on), spine angle change (down-the-line), lead arm bend at top (face-on, depth estimated, rough). Each says "Can't tell" with a reason when the angle is wrong, the swing isn't found, or confidence is low.
 - No club face, path or contact numbers.
 - Distances are in % of shoulder-to-hip length; inches shown assume a 19-inch torso, for comparing your own swings only.
@@ -41,3 +41,7 @@ Never commit screenshots, videos, backups or CSV exports (see `.gitignore`). Tes
 
 ## Tests
 `node tests/logic.test.js && node tests/import.test.js && node tests/swing.test.js`
+
+## Look
+
+Light theme built for reading outdoors. Sections live in the ☰ menu, which also holds Settings and the backup reminder. Fonts are Barlow and Barlow Semi Condensed (SIL Open Font License, `fonts/OFL.txt`), bundled in `fonts/` so the app works offline and loads nothing from other sites.
