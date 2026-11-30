@@ -1116,7 +1116,22 @@ document.addEventListener('submit', e => {
   ({ round: submitRound, session: submitSession, shot: submitShot, goals: submitGoals, import: submitImport }[f.dataset.form] || (() => {}))(f);
 });
 
+// Tap a skeleton image to see it full screen; tap anywhere (or Escape) to close.
+function closeZoom() { const z = document.getElementById('zoom'); if (z) z.remove(); }
+function openZoom(img) {
+  closeZoom();
+  const z = document.createElement('div'); z.id = 'zoom'; z.setAttribute('role', 'dialog'); z.setAttribute('aria-label', img.alt || 'Image');
+  const big = document.createElement('img'); big.src = img.src; big.alt = img.alt;
+  const cap = img.closest('figure') && img.closest('figure').querySelector('figcaption');
+  z.appendChild(big);
+  if (cap) { const p = document.createElement('p'); p.textContent = cap.textContent + ' · tap to close'; z.appendChild(p); }
+  document.body.appendChild(z);
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeZoom(); });
 document.addEventListener('click', e => {
+  if (e.target.closest('#zoom')) { closeZoom(); return; }
+  const zimg = e.target.closest('.keys img');
+  if (zimg) { openZoom(zimg); return; }
   const nav = e.target.closest('nav button');
   if (nav) {
     if (view === 'import' && imp && imp.status === 'review' && !confirm('Leave without saving this range session?')) return;
