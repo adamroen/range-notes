@@ -281,7 +281,10 @@ function backupBox() {
 function homeView() {
   const plan = buildPlan(data, new Date(), 45);
   let h = '<section class="hero"><p class="k">Your next practice</p><p class="big">45<small>min</small></p><p class="why">' +
-    (plan.usedRounds ? 'From your last ' + plan.rounds + ' round' + (plan.rounds > 1 ? 's' : '') + ' and 2 weeks of practice.' : 'A starter plan. Log a few rounds and it will follow your numbers.') + '</p></section>';
+    (plan.usedRounds ? 'From your last ' + plan.rounds + ' round' + (plan.rounds > 1 ? 's' : '') + ' and 2 weeks of practice.' : 'A starter plan. Log a few rounds and it will follow your numbers.') + '</p></section>' +
+    '<details class="card"><summary>How this plan is chosen</summary><p class="muted">It compares your last 5 rounds with your goals: putts, 3-putts, penalties, fairways, greens and up-and-downs. Areas where you miss a goal by the most come first. ' +
+    'It also checks your last 2 weeks of practice and moves up any area you have been skipping (aim: putting 30%, chipping 30%, wedges 15%, driving 15%, irons 10% of practice time). ' +
+    'The goals start as typical numbers for a 20-30 handicap. Set your own so the plan fits you.</p><button data-act="goto" data-view="settings">Set my goals</button></details>';
   plan.picks.forEach(p => {
     h += '<section class="card pick"><div class="pickhead"><h2>' + esc(LABEL[p.cat]) + '</h2><p class="mins">' + p.minutes + '<small>min</small></p></div>';
     if (p.why.length) h += '<div class="reasons">' + p.why.map(w => '<span class="pill">' + esc(w) + '</span>').join('') + '</div>';
@@ -942,15 +945,21 @@ function swingView() {
       '<button data-act="swdiscard">' + (sw.swings.some(y => y.saved) ? 'Done' : 'Discard') + '</button></section>';
     return h;
   }
+  const opt = (v, t, cur) => '<option value="' + v + '"' + (cur === v ? ' selected' : '') + '>' + t + '</option>';
+  if (sw.status === 'ready') {
+    // Step 2: the video is picked; set what it shows, then analyze. Settings are remembered for the next video.
+    return '<section class="card"><h2>Ready to analyze</h2><p class="muted">' + esc(sw.file.name) + ', ' + (sw.file.size / 1e6).toFixed(0) + ' MB</p>' +
+      '<label>Club<select data-act="swclub">' + data.settings.bag.map(c => '<option' + (c === sw.club ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
+      '<label>Camera<select data-act="swanglechoice">' + opt('auto', 'Work it out', sw.angleChoice) + opt('dtl', 'Down-the-line (behind)', sw.angleChoice) + opt('face', 'Face-on (in front)', sw.angleChoice) + '</select></label>' +
+      '<label>Video speed<select data-act="swslow">' + opt('auto', 'Work it out', sw.slow || 'auto') + opt('1', 'Normal speed', sw.slow) + opt('2', 'Slow-mo 2×', sw.slow) + opt('4', 'Slow-mo 4×', sw.slow) + opt('8', 'Slow-mo 8×', sw.slow) + '</select></label>' +
+      '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run swing 1 twice to check repeatability (slower)</label>' +
+      '<button class="primary wide" data-act="swgo">Analyze</button>' +
+      '<label class="filebtn soft">Choose a different video<input type="file" accept="video/*" data-act="swfile"></label></section>';
+  }
   h += (sw.status === 'error' ? '<div class="banner warn">' + esc(sw.error) + '</div>' : '') +
     '<div class="pickvideo"><div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg></div>' +
-    '<h2>Choose a swing video</h2><p class="muted">Finds every swing in it. The video stays on this phone.</p>' +
+    '<h2>Choose a swing video</h2><p class="muted">Then pick the club and analyze. The video stays on this phone.</p>' +
     '<input type="file" accept="video/*" data-act="swfile" aria-label="Choose a swing video"></div>' +
-    '<details class="setup"><summary>' + swChips() + '<span class="chg">Change</span></summary><section class="card">' +
-    '<div class="row"><label>Club<select data-act="swclub">' + data.settings.bag.map(c => '<option' + (c === sw.club ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
-    '<label>Camera<select data-act="swanglechoice"><option value="auto">Detect</option><option value="face"' + (sw.angleChoice === 'face' ? ' selected' : '') + '>Face-on</option><option value="dtl"' + (sw.angleChoice === 'dtl' ? ' selected' : '') + '>Down-the-line</option></select></label></div>' +
-    '<label>Video speed<select data-act="swslow"><option value="auto">Detect slow motion</option><option value="1"' + (sw.slow === '1' ? ' selected' : '') + '>Normal speed</option><option value="2"' + (sw.slow === '2' ? ' selected' : '') + '>Slow-mo 2×</option><option value="4"' + (sw.slow === '4' ? ' selected' : '') + '>Slow-mo 4×</option><option value="8"' + (sw.slow === '8' ? ' selected' : '') + '>Slow-mo 8×</option></select></label>' +
-    '<label class="check"><input type="checkbox" data-act="swtwice"' + (sw.twice ? ' checked' : '') + '> Run swing 1 twice to check repeatability (slower)</label></section></details>' +
     '<details class="card"><summary>How to film</summary><ul class="tips"><li>One video can hold many swings (up to 10 minutes). Each needs a second of standing still before it. Shorter videos are quicker to analyze.</li>' +
     '<li>Lock the camera: no tracking or panning, or your movement and the camera\'s get mixed up.</li>' +
     '<li>Phone on a stand at hip height, level, 3-4 m away. Whole body in frame, club head too.</li>' +
@@ -960,12 +969,6 @@ function swingView() {
     '<li>' + (hand === 'L' ? 'Set to left-handed.' : 'Set to right-handed.') + ' Change in Settings.</li></ul></details>';
   h += swingHistory();
   return h;
-}
-// The setup choices, shown as chips above the folded settings. Updated in place when a setting changes.
-function swChips() {
-  const cam = { auto: 'Camera: detect', face: 'Face-on', dtl: 'Down-the-line' }[sw.angleChoice || 'auto'];
-  const sp = !sw.slow || sw.slow === 'auto' ? 'Speed: auto' : sw.slow === '1' ? 'Normal speed' : 'Slow-mo ' + sw.slow + '×';
-  return '<span class="chips" id="sw-chips"><span class="chip">' + esc(sw.club) + '</span><span class="chip">' + cam + '</span><span class="chip">' + sp + '</span>' + (sw.twice ? '<span class="chip">Run twice</span>' : '') + '</span>';
 }
 function swingHistory() {
   const list = data.swings.slice().sort((a, b) => a.date < b.date ? 1 : -1);
@@ -1211,6 +1214,7 @@ document.addEventListener('click', e => {
   }
   else if (act === 'impcancel') { if (confirm('Discard this range session?')) { imp = null; view = 'practice'; render(); } }
   else if (act === 'delimport') { if (confirm('Delete this range session?')) { data.imports = data.imports.filter(r => r.id !== b.dataset.id); save(); render(); } }
+  else if (act === 'swgo') { if (sw && sw.file) startSwing(sw.file); }
   else if (act === 'swsave') saveSwing(b.dataset.base === '1');
   else if (act === 'swsaveall') saveAllSwings();
   else if (act === 'swsel') { sw.sel = +b.dataset.i; const y = window.scrollY; render(); window.scrollTo(0, y); }
@@ -1250,9 +1254,8 @@ document.addEventListener('change', e => {
   else if (t.dataset && /^sw(club|anglechoice|twice|slow)$/.test(t.dataset.act || '')) {
     const a = t.dataset.act;
     if (a === 'swclub') sw.club = t.value; else if (a === 'swanglechoice') sw.angleChoice = t.value; else if (a === 'swtwice') sw.twice = t.checked; else sw.slow = t.value;
-    const c = document.getElementById('sw-chips'); if (c) c.outerHTML = swChips();
   }
-  else if (t.dataset && t.dataset.act === 'swfile' && t.files && t.files[0]) { const f = t.files[0]; t.value = ''; startSwing(f); }
+  else if (t.dataset && t.dataset.act === 'swfile' && t.files && t.files[0]) { sw.file = t.files[0]; t.value = ''; sw.status = 'ready'; sw.error = null; render(); }
   else if (t.dataset && t.dataset.act === 'swangle') { sw.angle = t.value || null; swAnalyze(); const y = window.scrollY; render(); window.scrollTo(0, y); }
   else if (t.dataset && t.dataset.act === 'rangeclub') { rangeClub = t.value; const c = document.getElementById('range-chart'); if (c) c.innerHTML = rangeChart(); }
   else if (t.dataset && t.dataset.act === 'shots' && t.files && t.files.length) { const files = Array.from(t.files); t.value = ''; startImport(files); }
@@ -1288,6 +1291,8 @@ document.addEventListener('focusout', () => setTimeout(() => { if (!isField(docu
 
 /* ---------- boot ---------- */
 function boot() { load(); buildShell(); render(); }
+// A thin line under the header once the page scrolls, so content doesn't look like it slides under a smudge.
+window.addEventListener('scroll', () => { const h = document.querySelector('header.top'); if (h) h.classList.toggle('scrolled', window.scrollY > 4); }, { passive: true });
 // index.html loads these first; fetch any that a stale cached index.html left out.
 const missing = [['import.js', 'RNImport'], ['swing.js', 'RNSwing']].filter(m => !root[m[1]]);
 Promise.all(missing.map(m => new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = m[0]; sc.onload = res; sc.onerror = rej; document.head.appendChild(sc); })))

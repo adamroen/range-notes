@@ -1,7 +1,7 @@
 // Bump CACHE whenever any app file changes, so phones drop the old copy.
 // vendor/tesseract/* (~7 MB) is not precached. It goes in its own cache the first time an import runs,
 // and survives app updates. Change VENDOR only when those files change.
-const CACHE = 'range-notes-v11';
+const CACHE = 'range-notes-v12';
 // One cache per vendored library; the name changes only when that library's files change.
 const VENDOR = { tesseract: 'rn-vendor-tesseract-5.1.1', mediapipe: 'rn-vendor-mediapipe-1.2.3' };
 const VENDOR_NAMES = Object.values(VENDOR);
