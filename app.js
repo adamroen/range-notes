@@ -684,17 +684,35 @@ function seekTo(v, t) {
     v.currentTime = Math.min(Math.max(0, t), Math.max(0, v.duration - 0.001));
   });
 }
-function openVideo(file) {
+// iPhone Safari is fussy here: it may never fire 'loadeddata' for a video it isn't showing, and play()
+// can hang. So: wait only for metadata, kick decoding with a time-limited play(), give up after 45 s.
+function openVideo(file, onWait) {
   return new Promise((res, rej) => {
     const v = document.createElement('video');
-    v.muted = true; v.playsInline = true; v.setAttribute('playsinline', ''); v.preload = 'auto';
-    v.style.cssText = 'position:fixed;left:-9999px;width:2px;height:2px;';
+    v.muted = true; v.defaultMuted = true; v.playsInline = true;
+    v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
+    v.preload = 'auto';
+    // On screen but invisible: Safari may skip decoding for a video placed far off screen.
+    v.style.cssText = 'position:fixed;left:0;top:0;width:4px;height:4px;opacity:0.01;pointer-events:none;z-index:-1;';
     document.body.appendChild(v);
     const own = typeof file !== 'string', url = own ? URL.createObjectURL(file) : file;
     const drop = () => { if (own) URL.revokeObjectURL(url); };
-    v.onloadeddata = async () => { try { await v.play(); } catch (e) {} v.pause(); res({ v, close: () => { v.removeAttribute('src'); v.load(); v.remove(); drop(); } }); };
-    v.onerror = () => { v.remove(); drop(); rej(new Error('This video could not be opened. If it is H.265 (HEVC), try it on the iPhone, or export as H.264.')); };
-    v.src = url;
+    const close = () => { v.removeAttribute('src'); v.load(); v.remove(); drop(); };
+    const t0 = Date.now(); let done = false;
+    const tick = setInterval(() => { if (onWait) onWait(Math.round((Date.now() - t0) / 1000)); }, 1000);
+    const finish = err => { if (done) return; done = true; clearInterval(tick); clearTimeout(limit); if (err) { close(); rej(err); } else res({ v, close }); };
+    const limit = setTimeout(() => finish(new Error('The phone did not open this video within 45 seconds. Try a shorter clip, or one recorded at 1080p instead of 4K.')), 45000);
+    v.onloadedmetadata = async () => {
+      if (!(v.videoWidth > 0)) return; // some browsers fire this before the size is known; wait for the next event
+      const p = v.play(); // a brief play makes iPhone start decoding; never wait on it for long
+      if (p && p.then) await Promise.race([p.catch(() => {}), new Promise(r => setTimeout(r, 1500))]);
+      v.pause();
+      await seekTo(v, 0);
+      finish();
+    };
+    v.onloadeddata = v.onloadedmetadata;
+    v.onerror = () => finish(new Error('This video could not be opened. If it is H.265 (HEVC), try it on the iPhone, or export as H.264.'));
+    v.src = url; v.load();
   });
 }
 // One frame: draw (at most 960 px on the long side), run pose, return pixel landmarks + 3D world points.
@@ -724,7 +742,7 @@ async function runPose(file, onStatus, opts) {
   opts = opts || {};
   const lm = await getPose(onStatus);
   onStatus('Opening the video...');
-  const { v, close } = await openVideo(file);
+  const { v, close } = await openVideo(file, s => onStatus('Opening the video... ' + s + ' s'));
   try {
     const dur = v.duration;
     if (!(dur > 0)) throw new Error('This video has no length.');
